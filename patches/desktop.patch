@@ -1,17 +1,21 @@
 diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
-index 6b8af6b..e42ccd3 100644
+index 6b8af6b..fd3197a 100644
 --- a/Telegram/CMakeLists.txt
 +++ b/Telegram/CMakeLists.txt
-@@ -764,6 +764,8 @@ PRIVATE
+@@ -764,6 +764,12 @@ PRIVATE
      core/websocket_client.h
      countries/countries_manager.cpp
      countries/countries_manager.h
 +    dargram/dargram_api.cpp
 +    dargram/dargram_api.h
++    dargram/dargram_settings.cpp
++    dargram/dargram_settings.h
++    dargram/dargram_settings_box.cpp
++    dargram/dargram_settings_box.h
      data/business/data_business_chatbots.cpp
      data/business/data_business_chatbots.h
      data/business/data_business_common.cpp
-@@ -1698,6 +1700,8 @@ PRIVATE
+@@ -1698,6 +1704,8 @@ PRIVATE
      inline_bots/inline_results_inner.h
      inline_bots/inline_results_widget.cpp
      inline_bots/inline_results_widget.h
@@ -20,7 +24,7 @@ index 6b8af6b..e42ccd3 100644
      intro/intro_code.cpp
      intro/intro_code.h
      intro/intro_email.cpp
-@@ -3228,8 +3232,6 @@ target_include_directories(Telegram PRIVATE ${src_loc})
+@@ -3228,8 +3236,6 @@ target_include_directories(Telegram PRIVATE ${src_loc})
  
  target_compile_definitions(Telegram
  PRIVATE
@@ -63,6 +67,95 @@ index ca72404..20ccc60 100644
              VALUE "ProductVersion", "7.5.3.0"
          END
      END
+diff --git a/Telegram/SourceFiles/api/api_news_feed.cpp b/Telegram/SourceFiles/api/api_news_feed.cpp
+index 8b64d3b..b7e8172 100644
+--- a/Telegram/SourceFiles/api/api_news_feed.cpp
++++ b/Telegram/SourceFiles/api/api_news_feed.cpp
+@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "api/api_news_settings.h"
+ #include "apiwrap.h"
+ #include "core/application.h"
++#include "dargram/dargram_settings.h"
+ #include "data/components/sponsored_messages.h"
+ #include "data/data_channel.h"
+ #include "data/data_histories.h"
+@@ -354,6 +355,9 @@ void NewsFeed::requestForYou(int limit) {
+ void NewsFeed::requestAds(Fn<void(Data::SponsoredForNews&&)> done) {
+ 	if (_adsRequestId || _adsFinished || !_query.isEmpty()) {
+ 		return;
++	} else if (DarGram::HideSponsored()) {
++		_adsFinished = true;
++		return;
+ 	}
+ 	using Flag = MTPfeed_getSponsoredMessages::Flag;
+ 	_adsRequestId = _api.request(MTPfeed_GetSponsoredMessages(
+diff --git a/Telegram/SourceFiles/api/api_send_progress.cpp b/Telegram/SourceFiles/api/api_send_progress.cpp
+index 5bf904a..f46e5c6 100644
+--- a/Telegram/SourceFiles/api/api_send_progress.cpp
++++ b/Telegram/SourceFiles/api/api_send_progress.cpp
+@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "apiwrap.h"
+ #include "base/unixtime.h"
++#include "dargram/dargram_settings.h"
+ #include "data/data_peer.h"
+ #include "data/data_peer_values.h"
+ #include "data/data_user.h"
+@@ -109,10 +110,11 @@ bool SendProgressManager::updated(const Key &key, bool doing) {
+ }
+ 
+ void SendProgressManager::send(const Key &key, int progress) {
+-	if (skipRequest(key)) {
++	using Type = SendProgressType;
++	if (skipRequest(key)
++		|| (DarGram::HideTyping() && key.type != Type::Speaking)) {
+ 		return;
+ 	}
+-	using Type = SendProgressType;
+ 	const auto action = [&]() -> MTPsendMessageAction {
+ 		const auto p = MTP_int(progress);
+ 		switch (key.type) {
+diff --git a/Telegram/SourceFiles/api/api_updates.cpp b/Telegram/SourceFiles/api/api_updates.cpp
+index d38e217..5327442 100644
+--- a/Telegram/SourceFiles/api/api_updates.cpp
++++ b/Telegram/SourceFiles/api/api_updates.cpp
+@@ -25,6 +25,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "chat_helpers/emoji_interactions.h"
+ #include "chat_helpers/stickers_dice_pack.h"
+ #include "core/application.h"
++#include "dargram/dargram_settings.h"
+ #include "data/business/data_shortcut_messages.h"
+ #include "data/components/credits.h"
+ #include "data/components/ephemeral_messages.h"
+@@ -1507,7 +1508,11 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
+ 
+ 	case mtpc_updateDeleteMessages: {
+ 		const auto &d = update.c_updateDeleteMessages();
+-		_session->data().processNonChannelMessagesDeleted(d.vmessages().v);
++		_session->data().processNonChannelMessagesDeleted(
++			DarGram::KeepDeletedMessages(
++				_session,
++				PeerId(),
++				d.vmessages().v));
+ 	} break;
+ 
+ 	case mtpc_updateNewChannelMessage: {
+@@ -1571,9 +1576,13 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
+ 
+ 	case mtpc_updateDeleteChannelMessages: {
+ 		const auto &d = update.c_updateDeleteChannelMessages();
++		const auto peerId = peerFromChannel(d.vchannel_id().v);
+ 		_session->data().processMessagesDeleted(
+-			peerFromChannel(d.vchannel_id().v),
+-			d.vmessages().v);
++			peerId,
++			DarGram::KeepDeletedMessages(
++				_session,
++				peerId,
++				d.vmessages().v));
+ 	} break;
+ 
+ 	case mtpc_updatePinnedMessages: {
 diff --git a/Telegram/SourceFiles/boxes/about_box.cpp b/Telegram/SourceFiles/boxes/about_box.cpp
 index 924ede0..07feb3d 100644
 --- a/Telegram/SourceFiles/boxes/about_box.cpp
@@ -76,6 +169,26 @@ index 924ede0..07feb3d 100644
  
  	auto layout = box->verticalLayout();
  
+diff --git a/Telegram/SourceFiles/boxes/share_box.cpp b/Telegram/SourceFiles/boxes/share_box.cpp
+index 3515d06..cb03754 100644
+--- a/Telegram/SourceFiles/boxes/share_box.cpp
++++ b/Telegram/SourceFiles/boxes/share_box.cpp
+@@ -21,6 +21,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "core/application.h"
+ #include "core/core_settings.h"
+ #include "core/ui_integration.h"
++#include "dargram/dargram_settings.h"
+ #include "data/business/data_shortcut_messages.h"
+ #include "data/data_changes.h"
+ #include "data/data_channel.h"
+@@ -273,6 +274,7 @@ ShareBox::ShareBox(QWidget*, Descriptor &&descriptor)
+ 	? std::move(_descriptor.copyLinkText)
+ 	: tr::lng_share_copy_link())
+ , _searchTimer([=] { searchByUsername(); }) {
++	_forwardOptions.dropNames = DarGram::ForwardNoAuthor();
+ 	if (_bottomWidget) {
+ 		_bottomWidget->setParent(this);
+ 		_bottomWidget->resizeToWidth(st::boxWideWidth);
 diff --git a/Telegram/SourceFiles/config.h b/Telegram/SourceFiles/config.h
 index 744cbc1..60ce072 100644
 --- a/Telegram/SourceFiles/config.h
@@ -331,6 +444,408 @@ index 0000000..828a7fb
 +[[nodiscard]] bool SaveApiCredentials(int32 apiId, const QString &apiHash);
 +
 +} // namespace DarGram
+diff --git a/Telegram/SourceFiles/dargram/dargram_settings.cpp b/Telegram/SourceFiles/dargram/dargram_settings.cpp
+new file mode 100644
+index 0000000..285ea8b
+--- /dev/null
++++ b/Telegram/SourceFiles/dargram/dargram_settings.cpp
+@@ -0,0 +1,189 @@
++/*
++This file is part of DarGram, a modification of Telegram Desktop.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "dargram/dargram_settings.h"
++
++#include "data/data_session.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "lang/lang_instance.h"
++#include "main/main_session.h"
++#include "settings.h"
++
++#include <QtCore/QDir>
++#include <QtCore/QFile>
++
++namespace DarGram {
++namespace {
++
++struct SettingInfo {
++	Setting setting;
++	const char *key;
++	bool defaultValue;
++};
++
++constexpr auto kSettings = std::array<SettingInfo, 7>{ {
++	{ Setting::KeepDeleted, "keep_deleted", true },
++	{ Setting::HideRead, "hide_read", false },
++	{ Setting::HideTyping, "hide_typing", false },
++	{ Setting::ForwardNoAuthor, "forward_no_author", true },
++	{ Setting::HideStories, "hide_stories", false },
++	{ Setting::HidePremium, "hide_premium", false },
++	{ Setting::HideSponsored, "hide_sponsored", false },
++} };
++
++struct State {
++	base::flat_map<Setting, bool> values;
++	bool loaded = false;
++	rpl::event_stream<> changes;
++	base::flat_map<uint64, base::flat_set<FullMsgId>> deleted;
++};
++
++[[nodiscard]] State &CurrentState() {
++	static auto result = State();
++	return result;
++}
++
++[[nodiscard]] QString SettingsFolder() {
++	return cWorkingDir() + u"tdata/"_q;
++}
++
++[[nodiscard]] QString SettingsPath() {
++	return SettingsFolder() + u"dargram_settings"_q;
++}
++
++void EnsureLoaded() {
++	auto &state = CurrentState();
++	if (state.loaded || cWorkingDir().isEmpty()) {
++		return;
++	}
++	state.loaded = true;
++	for (const auto &info : kSettings) {
++		state.values[info.setting] = info.defaultValue;
++	}
++	auto file = QFile(SettingsPath());
++	if (!file.open(QIODevice::ReadOnly)) {
++		return;
++	}
++	const auto lines = QString::fromUtf8(file.readAll()).split(
++		QChar('\n'),
++		Qt::SkipEmptyParts);
++	for (const auto &line : lines) {
++		const auto parts = line.trimmed().split(QChar('='));
++		if (parts.size() != 2) {
++			continue;
++		}
++		for (const auto &info : kSettings) {
++			if (parts[0] == QLatin1String(info.key)) {
++				state.values[info.setting] = (parts[1] == u"1"_q);
++			}
++		}
++	}
++}
++
++void Save() {
++	const auto &state = CurrentState();
++	if (cWorkingDir().isEmpty() || !QDir().mkpath(SettingsFolder())) {
++		LOG(("DarGram Error: Could not create settings folder."));
++		return;
++	}
++	auto data = QByteArray();
++	for (const auto &info : kSettings) {
++		const auto i = state.values.find(info.setting);
++		const auto value = (i != end(state.values))
++			? i->second
++			: info.defaultValue;
++		data += QByteArray(info.key) + (value ? "=1\n" : "=0\n");
++	}
++	auto file = QFile(SettingsPath());
++	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)
++		|| file.write(data) != data.size()) {
++		LOG(("DarGram Error: Could not write settings."));
++	}
++}
++
++[[nodiscard]] bool IsRussian() {
++	const auto &instance = Lang::GetInstance();
++	return instance.id().toLower().startsWith(u"ru"_q)
++		|| instance.baseId().toLower().startsWith(u"ru"_q);
++}
++
++} // namespace
++
++bool Get(Setting setting) {
++	EnsureLoaded();
++	const auto &values = CurrentState().values;
++	const auto i = values.find(setting);
++	if (i != end(values)) {
++		return i->second;
++	}
++	for (const auto &info : kSettings) {
++		if (info.setting == setting) {
++			return info.defaultValue;
++		}
++	}
++	return false;
++}
++
++void Set(Setting setting, bool value) {
++	EnsureLoaded();
++	auto &state = CurrentState();
++	if (Get(setting) == value) {
++		return;
++	}
++	state.values[setting] = value;
++	Save();
++	state.changes.fire({});
++}
++
++rpl::producer<> SettingsChanges() {
++	return CurrentState().changes.events();
++}
++
++QString TextNow(const char *english, const char *russian) {
++	return QString::fromUtf8(IsRussian() ? russian : english);
++}
++
++rpl::producer<QString> Text(const char *english, const char *russian) {
++	return rpl::single(rpl::empty) | rpl::then(
++		Lang::GetInstance().updated()
++	) | rpl::map([=] {
++		return TextNow(english, russian);
++	});
++}
++
++QVector<MTPint> KeepDeletedMessages(
++		not_null<Main::Session*> session,
++		PeerId peerId,
++		const QVector<MTPint> &ids) {
++	if (!KeepDeleted()) {
++		return ids;
++	}
++	auto &deleted = CurrentState().deleted[session->uniqueId()];
++	auto &owner = session->data();
++	auto result = QVector<MTPint>();
++	for (const auto &id : ids) {
++		const auto item = peerId
++			? owner.message(peerId, id.v)
++			: owner.nonChannelMessage(id.v);
++		if (!item || !item->isRegular()) {
++			result.push_back(id);
++			continue;
++		}
++		if (deleted.emplace(item->fullId()).second) {
++			owner.requestItemViewRefresh(item);
++		}
++	}
++	return result;
++}
++
++bool IsMessageDeleted(not_null<const HistoryItem*> item) {
++	const auto &all = CurrentState().deleted;
++	const auto i = all.find(item->history()->session().uniqueId());
++	return (i != end(all)) && i->second.contains(item->fullId());
++}
++
++} // namespace DarGram
+diff --git a/Telegram/SourceFiles/dargram/dargram_settings.h b/Telegram/SourceFiles/dargram/dargram_settings.h
+new file mode 100644
+index 0000000..431d6bf
+--- /dev/null
++++ b/Telegram/SourceFiles/dargram/dargram_settings.h
+@@ -0,0 +1,70 @@
++/*
++This file is part of DarGram, a modification of Telegram Desktop.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++class HistoryItem;
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace DarGram {
++
++enum class Setting {
++	KeepDeleted,
++	HideRead,
++	HideTyping,
++	ForwardNoAuthor,
++	HideStories,
++	HidePremium,
++	HideSponsored,
++};
++
++// DarGram settings, kept in tdata/dargram_settings inside the working folder.
++[[nodiscard]] bool Get(Setting setting);
++void Set(Setting setting, bool value);
++[[nodiscard]] rpl::producer<> SettingsChanges();
++
++[[nodiscard]] inline bool KeepDeleted() {
++	return Get(Setting::KeepDeleted);
++}
++[[nodiscard]] inline bool HideRead() {
++	return Get(Setting::HideRead);
++}
++[[nodiscard]] inline bool HideTyping() {
++	return Get(Setting::HideTyping);
++}
++[[nodiscard]] inline bool ForwardNoAuthor() {
++	return Get(Setting::ForwardNoAuthor);
++}
++[[nodiscard]] inline bool HideStories() {
++	return Get(Setting::HideStories);
++}
++[[nodiscard]] inline bool HidePremium() {
++	return Get(Setting::HidePremium);
++}
++[[nodiscard]] inline bool HideSponsored() {
++	return Get(Setting::HideSponsored);
++}
++
++// DarGram texts are not in the cloud language packs,
++// so they are chosen here: Russian for Russian interface, English otherwise.
++[[nodiscard]] QString TextNow(const char *english, const char *russian);
++[[nodiscard]] rpl::producer<QString> Text(
++	const char *english,
++	const char *russian);
++
++// Messages deleted by the server stay in chat with a "deleted" mark.
++// Returns ids of messages that were not kept and must be deleted as usual.
++// peerId is empty for messages outside of channels.
++[[nodiscard]] QVector<MTPint> KeepDeletedMessages(
++	not_null<Main::Session*> session,
++	PeerId peerId,
++	const QVector<MTPint> &ids);
++[[nodiscard]] bool IsMessageDeleted(not_null<const HistoryItem*> item);
++
++} // namespace DarGram
+diff --git a/Telegram/SourceFiles/dargram/dargram_settings_box.cpp b/Telegram/SourceFiles/dargram/dargram_settings_box.cpp
+new file mode 100644
+index 0000000..1d66460
+--- /dev/null
++++ b/Telegram/SourceFiles/dargram/dargram_settings_box.cpp
+@@ -0,0 +1,102 @@
++/*
++This file is part of DarGram, a modification of Telegram Desktop.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "dargram/dargram_settings_box.h"
++
++#include "dargram/dargram_settings.h"
++#include "lang/lang_keys.h"
++#include "ui/layers/generic_box.h"
++#include "ui/vertical_list.h"
++#include "ui/widgets/buttons.h"
++#include "styles/style_layers.h"
++#include "styles/style_settings.h"
++
++namespace DarGram {
++namespace {
++
++void AddToggle(
++		not_null<Ui::VerticalLayout*> container,
++		rpl::producer<QString> text,
++		Setting setting) {
++	container->add(object_ptr<Ui::SettingsButton>(
++		container,
++		std::move(text),
++		st::settingsButtonNoIcon
++	))->toggleOn(
++		rpl::single(Get(setting))
++	)->toggledChanges(
++	) | rpl::filter([=](bool toggled) {
++		return (toggled != Get(setting));
++	}) | rpl::on_next([=](bool toggled) {
++		Set(setting, toggled);
++	}, container->lifetime());
++}
++
++} // namespace
++
++void SettingsBox(not_null<Ui::GenericBox*> box) {
++	box->setTitle(Text("DarGram settings", "Настройки DarGram"));
++	box->setWidth(st::boxWideWidth);
++	box->addButton(tr::lng_about_done(), [=] { box->closeBox(); });
++
++	const auto container = box->verticalLayout();
++
++	Ui::AddSkip(container);
++	Ui::AddSubsectionTitle(container, Text("Messages", "Сообщения"));
++	AddToggle(
++		container,
++		Text("Keep deleted messages", "Сохранять удалённые сообщения"),
++		Setting::KeepDeleted);
++	AddToggle(
++		container,
++		Text("Forward without author", "Пересылать без автора"),
++		Setting::ForwardNoAuthor);
++	Ui::AddSkip(container);
++	Ui::AddDividerText(container, Text(
++		"Deleted messages stay in the chat with a \"deleted\" mark "
++		"next to the time until the app is restarted. Forwarded messages "
++		"are sent without \"Forwarded from\", you can change it "
++		"before sending.",
++		"Удалённые сообщения остаются в чате с пометкой «удалено» у "
++		"времени до перезапуска приложения. Пересланные сообщения "
++		"отправляются без «Переслано от», перед отправкой это можно "
++		"изменить."));
++
++	Ui::AddSkip(container);
++	Ui::AddSubsectionTitle(container, Text("Privacy", "Приватность"));
++	AddToggle(
++		container,
++		Text("Hide \"read\" status", "Скрывать «прочитано»"),
++		Setting::HideRead);
++	AddToggle(
++		container,
++		Text("Hide \"typing\" status", "Скрывать «печатает»"),
++		Setting::HideTyping);
++	Ui::AddSkip(container);
++	Ui::AddDividerText(container, Text(
++		"Messages you read are not marked as read for others. "
++		"Nobody sees that you are typing or sending a file.",
++		"Прочитанные сообщения не отмечаются прочитанными у собеседника. "
++		"Никто не видит, что вы печатаете или отправляете файл."));
++
++	Ui::AddSkip(container);
++	Ui::AddSubsectionTitle(container, Text("Feed", "Лента"));
++	AddToggle(
++		container,
++		Text("Hide stories", "Скрывать истории"),
++		Setting::HideStories);
++	AddToggle(
++		container,
++		Text("Hide Premium button", "Скрывать кнопку Premium"),
++		Setting::HidePremium);
++	AddToggle(
++		container,
++		Text("Hide ads in channels", "Скрывать рекламу в каналах"),
++		Setting::HideSponsored);
++	Ui::AddSkip(container);
++}
++
++} // namespace DarGram
+diff --git a/Telegram/SourceFiles/dargram/dargram_settings_box.h b/Telegram/SourceFiles/dargram/dargram_settings_box.h
+new file mode 100644
+index 0000000..3a06726
+--- /dev/null
++++ b/Telegram/SourceFiles/dargram/dargram_settings_box.h
+@@ -0,0 +1,17 @@
++/*
++This file is part of DarGram, a modification of Telegram Desktop.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++namespace Ui {
++class GenericBox;
++} // namespace Ui
++
++namespace DarGram {
++
++void SettingsBox(not_null<Ui::GenericBox*> box);
++
++} // namespace DarGram
 diff --git a/Telegram/SourceFiles/data/components/passkeys.cpp b/Telegram/SourceFiles/data/components/passkeys.cpp
 index 5f376d3..906a72b 100644
 --- a/Telegram/SourceFiles/data/components/passkeys.cpp
@@ -354,6 +869,249 @@ index 5f376d3..906a72b 100644
  	)).done([=](const MTPauth_PasskeyLoginOptions &result) {
  		const auto &data = result.data();
  		if (const auto p = Passkey::DeserializeLoginData(
+diff --git a/Telegram/SourceFiles/data/components/sponsored_messages.cpp b/Telegram/SourceFiles/data/components/sponsored_messages.cpp
+index ead2e7f..d0bc6a9 100644
+--- a/Telegram/SourceFiles/data/components/sponsored_messages.cpp
++++ b/Telegram/SourceFiles/data/components/sponsored_messages.cpp
+@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "api/api_text_entities.h"
+ #include "apiwrap.h"
+ #include "core/click_handler_types.h"
++#include "dargram/dargram_settings.h"
+ #include "data/data_document.h"
+ #include "data/data_file_origin.h"
+ #include "data/data_media_preload.h"
+@@ -300,7 +301,9 @@ HistoryItem *SponsoredMessages::injectItem(
+ }
+ 
+ bool SponsoredMessages::canHaveFor(not_null<History*> history) const {
+-	if (history->peer->isChannel()) {
++	if (DarGram::HideSponsored()) {
++		return false;
++	} else if (history->peer->isChannel()) {
+ 		return true;
+ 	} else if (const auto user = history->peer->asUser()) {
+ 		return user->isBot();
+@@ -309,7 +312,8 @@ bool SponsoredMessages::canHaveFor(not_null<History*> history) const {
+ }
+ 
+ bool SponsoredMessages::canHaveFor(not_null<HistoryItem*> item) const {
+-	return item->history()->peer->isBroadcast()
++	return !DarGram::HideSponsored()
++		&& item->history()->peer->isBroadcast()
+ 		&& item->isRegular();
+ }
+ 
+diff --git a/Telegram/SourceFiles/data/data_channel.cpp b/Telegram/SourceFiles/data/data_channel.cpp
+index ca2ebb6..544e88a 100644
+--- a/Telegram/SourceFiles/data/data_channel.cpp
++++ b/Telegram/SourceFiles/data/data_channel.cpp
+@@ -17,6 +17,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "base/timer_rpl.h"
+ #include "base/unixtime.h"
+ #include "core/application.h"
++#include "dargram/dargram_settings.h"
+ #include "data/components/credits.h"
+ #include "data/notify/data_notify_settings.h"
+ #include "data/data_changes.h"
+@@ -1232,11 +1233,11 @@ const Data::AllowedReactions &ChannelData::allowedReactions() const {
+ }
+ 
+ bool ChannelData::hasActiveStories() const {
+-	return flags() & Flag::HasActiveStories;
++	return !DarGram::HideStories() && (flags() & Flag::HasActiveStories);
+ }
+ 
+ bool ChannelData::hasUnreadStories() const {
+-	return flags() & Flag::HasUnreadStories;
++	return !DarGram::HideStories() && (flags() & Flag::HasUnreadStories);
+ }
+ 
+ bool ChannelData::hasActiveVideoStream() const {
+diff --git a/Telegram/SourceFiles/data/data_histories.cpp b/Telegram/SourceFiles/data/data_histories.cpp
+index fd10460..c04b7ad 100644
+--- a/Telegram/SourceFiles/data/data_histories.cpp
++++ b/Telegram/SourceFiles/data/data_histories.cpp
+@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "base/random.h"
+ #include "base/unixtime.h"
+ #include "core/application.h"
++#include "dargram/dargram_settings.h"
+ #include "data/business/data_shortcut_messages.h"
+ #include "data/components/ephemeral_messages.h"
+ #include "data/components/scheduled_messages.h"
+@@ -753,6 +754,12 @@ void Histories::sendReadRequests() {
+ void Histories::sendReadRequest(not_null<History*> history, State &state) {
+ 	Expects(state.willReadTill > state.sentReadTill);
+ 
++	if (DarGram::HideRead()) {
++		// Read locally, but don't tell the server.
++		state.willReadTill = 0;
++		state.willReadWhen = 0;
++		return;
++	}
+ 	const auto tillId = state.sentReadTill = base::take(state.willReadTill);
+ 	state.willReadWhen = 0;
+ 	state.sentReadDone = false;
+diff --git a/Telegram/SourceFiles/data/data_replies_list.cpp b/Telegram/SourceFiles/data/data_replies_list.cpp
+index 4da4d10..045bed9 100644
+--- a/Telegram/SourceFiles/data/data_replies_list.cpp
++++ b/Telegram/SourceFiles/data/data_replies_list.cpp
+@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "apiwrap.h"
+ #include "core/application.h"
++#include "dargram/dargram_settings.h"
+ #include "data/data_changes.h"
+ #include "data/data_channel.h"
+ #include "data/data_forum.h"
+@@ -968,6 +969,9 @@ void RepliesList::sendReadTillRequest() {
+ 	if (_readRequestTimer.isActive()) {
+ 		_readRequestTimer.cancel();
+ 	}
++	if (DarGram::HideRead()) {
++		return;
++	}
+ 	const auto api = &_history->session().api();
+ 	api->request(base::take(_readRequestId)).cancel();
+ 
+diff --git a/Telegram/SourceFiles/data/data_saved_sublist.cpp b/Telegram/SourceFiles/data/data_saved_sublist.cpp
+index 10885fc..da53484 100644
+--- a/Telegram/SourceFiles/data/data_saved_sublist.cpp
++++ b/Telegram/SourceFiles/data/data_saved_sublist.cpp
+@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "api/api_unread_things.h"
+ #include "apiwrap.h"
+ #include "core/application.h"
++#include "dargram/dargram_settings.h"
+ #include "data/data_changes.h"
+ #include "data/data_channel.h"
+ #include "data/data_drafts.h"
+@@ -655,6 +656,9 @@ void SavedSublist::sendReadTillRequest() {
+ 	if (_readRequestTimer.isActive()) {
+ 		_readRequestTimer.cancel();
+ 	}
++	if (DarGram::HideRead()) {
++		return;
++	}
+ 	const auto api = &_parent->session().api();
+ 	api->request(base::take(_readRequestId)).cancel();
+ 
+diff --git a/Telegram/SourceFiles/data/data_user.cpp b/Telegram/SourceFiles/data/data_user.cpp
+index 160fff4..db70946 100644
+--- a/Telegram/SourceFiles/data/data_user.cpp
++++ b/Telegram/SourceFiles/data/data_user.cpp
+@@ -17,6 +17,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "apiwrap.h"
+ #include "base/timer_rpl.h"
+ #include "core/application.h"
++#include "dargram/dargram_settings.h"
+ #include "data/business/data_business_common.h"
+ #include "data/business/data_business_info.h"
+ #include "data/components/credits.h"
+@@ -278,11 +279,11 @@ void UserData::setWalletCard(std::optional<Data::WalletCard> card) {
+ }
+ 
+ bool UserData::hasActiveStories() const {
+-	return flags() & Flag::HasActiveStories;
++	return !DarGram::HideStories() && (flags() & Flag::HasActiveStories);
+ }
+ 
+ bool UserData::hasUnreadStories() const {
+-	return flags() & Flag::HasUnreadStories;
++	return !DarGram::HideStories() && (flags() & Flag::HasUnreadStories);
+ }
+ 
+ bool UserData::hasActiveVideoStream() const {
+diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_stories_content.cpp b/Telegram/SourceFiles/dialogs/ui/dialogs_stories_content.cpp
+index d4e3721..72abea8 100644
+--- a/Telegram/SourceFiles/dialogs/ui/dialogs_stories_content.cpp
++++ b/Telegram/SourceFiles/dialogs/ui/dialogs_stories_content.cpp
+@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "boxes/story_drafts_box.h"
+ #include "core/application.h"
+ #include "core/core_settings.h"
++#include "dargram/dargram_settings.h"
+ #include "data/data_changes.h"
+ #include "data/data_document.h"
+ #include "data/data_photo.h"
+@@ -182,9 +183,12 @@ rpl::producer<Content> ContentForSession(
+ 			stories->sourcesChanged(list),
+ 			session->api().stories().uploadsChanges(),
+ 			session->appConfig().refreshed(),
+-			stories->viewedSelfTillChanged()
++			stories->viewedSelfTillChanged(),
++			DarGram::SettingsChanges()
+ 		)) | rpl::on_next([=] {
+-			consumer.put_next(state->next());
++			consumer.put_next(DarGram::HideStories()
++				? Content()
++				: state->next());
+ 		}, result);
+ 		return result;
+ 	};
+diff --git a/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp b/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+index 548898b..a70d768 100644
+--- a/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "chat_helpers/emoji_interactions.h"
+ #include "core/click_handler_types.h"
+ #include "core/ui_integration.h"
++#include "dargram/dargram_settings.h"
+ #include "data/data_channel.h"
+ #include "data/data_message_reactions.h"
+ #include "data/data_session.h"
+@@ -153,6 +154,7 @@ int BottomInfo::firstLineWidth() const {
+ 
+ bool BottomInfo::isWide() const {
+ 	return (_data.flags & Data::Flag::Edited)
++		|| (_data.flags & Data::Flag::DarGramDeleted)
+ 		|| _data.scheduleRepeatPeriod
+ 		|| !_data.author.isEmpty()
+ 		|| !_views.isEmpty()
+@@ -529,14 +531,17 @@ void BottomInfo::layoutDateText() {
+ 		: _data.scheduleRepeatPeriod
+ 		? (SchedulePeriodText(_data.scheduleRepeatPeriod) + ' ')
+ 		: QString();
++	const auto deleted = (_data.flags & Data::Flag::DarGramDeleted)
++		? (DarGram::TextNow("deleted", "удалено") + ' ')
++		: QString();
+ 	const auto author = _data.author;
+ 	const auto prefix = !author.isEmpty() ? u", "_q : QString();
+-	const auto date = editedPrimary
++	const auto date = deleted + (editedPrimary
+ 		? FormatEditedDate(_data.date, _data.editedDate)
+ 		: edited + ((_data.flags
+ 			& (Data::Flag::ForwardedDate | Data::Flag::FullDate))
+ 		? Ui::FormatDateTimeSavedFrom(_data.date)
+-		: QLocale().toString(_data.date.time(), QLocale::ShortFormat));
++		: QLocale().toString(_data.date.time(), QLocale::ShortFormat)));
+ 	const auto afterAuthor = prefix + date;
+ 	const auto afterAuthorWidth = st::msgDateFont->width(afterAuthor);
+ 	const auto authorWidth = st::msgDateFont->width(author);
+@@ -732,6 +737,9 @@ BottomInfo::Data BottomInfoDataFromMessage(not_null<Message*> message) {
+ 	if (IsAnchoredEphemeral(item)) {
+ 		result.flags |= Flag::Updated;
+ 	}
++	if (DarGram::IsMessageDeleted(item)) {
++		result.flags |= Flag::DarGramDeleted;
++	}
+ 	if (const auto views = item->Get<HistoryMessageViews>()) {
+ 		if (views->views.count >= 0) {
+ 			result.views = views->views.count;
+diff --git a/Telegram/SourceFiles/history/view/history_view_bottom_info.h b/Telegram/SourceFiles/history/view/history_view_bottom_info.h
+index 453f7a0..d3c297b 100644
+--- a/Telegram/SourceFiles/history/view/history_view_bottom_info.h
++++ b/Telegram/SourceFiles/history/view/history_view_bottom_info.h
+@@ -50,6 +50,7 @@ public:
+ 			Ephemeral      = 0x1000,
+ 			Updated        = 0x2000,
+ 			FullDate       = 0x4000,
++			DarGramDeleted = 0x8000,
+ 			//Unread, // We don't want to pass and update it in Date for now.
+ 		};
+ 		friend inline constexpr bool is_flag_type(Flag) { return true; };
 diff --git a/Telegram/SourceFiles/intro/intro_api.cpp b/Telegram/SourceFiles/intro/intro_api.cpp
 new file mode 100644
 index 0000000..f21a781
@@ -722,6 +1480,63 @@ index 3672cfa..67cf928 100644
  #endif // OS_WIN_STORE
  	}
  	return QString();
+diff --git a/Telegram/SourceFiles/settings/sections/settings_main.cpp b/Telegram/SourceFiles/settings/sections/settings_main.cpp
+index 3485bb0..f683fa8 100644
+--- a/Telegram/SourceFiles/settings/sections/settings_main.cpp
++++ b/Telegram/SourceFiles/settings/sections/settings_main.cpp
+@@ -22,6 +22,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "boxes/username_box.h"
+ #include "core/application.h"
+ #include "core/click_handler_types.h"
++#include "dargram/dargram_settings.h"
++#include "dargram/dargram_settings_box.h"
+ #include "data/components/credits.h"
+ #include "data/components/promo_suggestions.h"
+ #include "data/data_chat_filters.h"
+@@ -470,6 +472,16 @@ void BuildSectionButtons(SectionBuilder &builder) {
+ 		},
+ 		.keywords = { u"translate"_q, u"localization"_q, u"language"_q },
+ 	});
++
++	builder.addButton({
++		.id = u"main/dargram"_q,
++		.title = DarGram::Text("DarGram settings", "Настройки DarGram"),
++		.icon = { &st::menuIconCustomize },
++		.onClick = [=] {
++			controller->show(Box(DarGram::SettingsBox));
++		},
++		.keywords = { u"dargram"_q, u"deleted"_q, u"stories"_q, u"ads"_q },
++	});
+ }
+ 
+ void BuildInterfaceScale(SectionBuilder &builder) {
+@@ -508,15 +520,17 @@ void BuildPremiumSection(SectionBuilder &builder) {
+ 	builder.addDivider();
+ 	builder.addSkip();
+ 
+-	builder.addPremiumButton({
+-		.id = u"main/premium"_q,
+-		.title = tr::lng_premium_summary_title(),
+-		.onClick = [=] {
+-			controller->setPremiumRef("settings");
+-			showOther(PremiumId());
+-		},
+-		.keywords = { u"subscription"_q },
+-	});
++	if (!DarGram::HidePremium()) {
++		builder.addPremiumButton({
++			.id = u"main/premium"_q,
++			.title = tr::lng_premium_summary_title(),
++			.onClick = [=] {
++				controller->setPremiumRef("settings");
++				showOther(PremiumId());
++			},
++			.keywords = { u"subscription"_q },
++		});
++	}
+ 
+ 	session->credits().load();
+ 	builder.addPremiumButton({
 diff --git a/Telegram/SourceFiles/settings/sections/settings_notifications.cpp b/Telegram/SourceFiles/settings/sections/settings_notifications.cpp
 index 38ae17e..52f4126 100644
 --- a/Telegram/SourceFiles/settings/sections/settings_notifications.cpp
@@ -774,6 +1589,32 @@ index 319e23e..a4fd3c5 100644
  		u"https://desktop.telegram.org"_q));
  	_telegram->setLinksTrusted();
  	// The canary version is too long for the "Version {version}" form.
+diff --git a/Telegram/SourceFiles/window/window_peer_menu.cpp b/Telegram/SourceFiles/window/window_peer_menu.cpp
+index 12de740..430ad8a 100644
+--- a/Telegram/SourceFiles/window/window_peer_menu.cpp
++++ b/Telegram/SourceFiles/window/window_peer_menu.cpp
+@@ -52,6 +52,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "chat_helpers/share_message_phrase_factory.h"
+ #include "core/application.h"
+ #include "core/ui_integration.h"
++#include "dargram/dargram_settings.h"
+ #include "data/components/scheduled_messages.h"
+ #include "data/components/welcome_messages.h"
+ #include "data/notify/data_notify_settings.h"
+@@ -3829,7 +3830,12 @@ base::weak_qptr<Ui::BoxContent> ShowForwardMessagesBox(
+ 		Fn<void()> &&successCallback) {
+ 	return ShowForwardMessagesBox(
+ 		navigation,
+-		Data::ForwardDraft{ .ids = std::move(items) },
++		Data::ForwardDraft{
++			.ids = std::move(items),
++			.options = (DarGram::ForwardNoAuthor()
++				? Data::ForwardOptions::NoSenderNames
++				: Data::ForwardOptions::PreserveInfo),
++		},
+ 		std::move(successCallback));
+ }
+ 
 diff --git a/Telegram/SourceFiles/window/window_restore_shell.cpp b/Telegram/SourceFiles/window/window_restore_shell.cpp
 index b93e227..c32a8a4 100644
 --- a/Telegram/SourceFiles/window/window_restore_shell.cpp

@@ -4,6 +4,16 @@
 свои api_id и api_hash (их выдают на https://my.telegram.org/apps) и дальше
 работает с ними.
 
+В разделе «Настройки DarGram» (Android: Настройки > DarGram, Desktop:
+Настройки > Настройки DarGram) есть переключатели:
+
+- сохранять удалённые сообщения: они остаются в чате с пометкой «удалено» у времени (на Desktop до перезапуска)
+- пересылать без автора (без «Переслано от»)
+- скрывать «прочитано» и «печатает»
+- скрывать истории, кнопку Premium и рекламу в каналах
+
+Патчи:
+
 - `patches/android.patch` для [DrKLO/Telegram](https://github.com/DrKLO/Telegram), коммит `4a0740dc2a41` (13.4.6)
 - `patches/desktop.patch` для [telegramdesktop/tdesktop](https://github.com/telegramdesktop/tdesktop), тег `v7.5.3`
 

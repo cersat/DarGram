@@ -1,12 +1,13 @@
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
-index 6898ab9..27189d9 100644
+index 6898ab9..fc7175f 100644
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
-@@ -305,6 +305,8 @@ public class ApplicationLoader extends Application {
+@@ -305,6 +305,9 @@ public class ApplicationLoader extends Application {
              return;
          }
  
 +        DarGramApi.load();
++        DarGramSettings.load();
 +
          // AndroidUtilities must be initialized before FileLog
          final String helloWorld = AndroidUtilities.getHelloWorld();
@@ -101,6 +102,226 @@ index 0000000..6a18b90
 +		return ApplicationLoader.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
 +	}
 +}
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/DarGramDeleted.java b/TMessagesProj/src/main/java/org/telegram/messenger/DarGramDeleted.java
+new file mode 100644
+index 0000000..2008d73
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/DarGramDeleted.java
+@@ -0,0 +1,133 @@
++package org.telegram.messenger;
++
++import org.telegram.SQLite.SQLiteCursor;
++import org.telegram.SQLite.SQLiteDatabase;
++import org.telegram.SQLite.SQLitePreparedStatement;
++import org.telegram.tgnet.TLRPC;
++
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.concurrent.ConcurrentHashMap;
++
++// Messages that the server deleted but DarGram keeps, marked as deleted.
++// Ids are kept per peer key: -channelId for channels, 0 for users and basic groups (their ids are shared by the account).
++public class DarGramDeleted {
++
++	private static final DarGramDeleted[] Instance = new DarGramDeleted[UserConfig.MAX_ACCOUNT_COUNT];
++
++	private final int currentAccount;
++	private final ConcurrentHashMap<Long, HashSet<Integer>> deleted = new ConcurrentHashMap<>();
++
++	public static DarGramDeleted getInstance(int num) {
++		DarGramDeleted localInstance = Instance[num];
++		if (localInstance == null) {
++			synchronized (DarGramDeleted.class) {
++				localInstance = Instance[num];
++				if (localInstance == null) {
++					Instance[num] = localInstance = new DarGramDeleted(num);
++				}
++			}
++		}
++		return localInstance;
++	}
++
++	private DarGramDeleted(int account) {
++		currentAccount = account;
++	}
++
++	public static long getKey(TLRPC.Message message) {
++		if (message == null || message.peer_id == null || message.peer_id.channel_id == 0) {
++			return 0;
++		}
++		return -message.peer_id.channel_id;
++	}
++
++	public static boolean isDeleted(MessageObject messageObject) {
++		if (messageObject == null || messageObject.messageOwner == null || messageObject.scheduled || messageObject.getId() <= 0) {
++			return false;
++		}
++		return getInstance(messageObject.currentAccount).isDeleted(getKey(messageObject.messageOwner), messageObject.getId());
++	}
++
++	public boolean isDeleted(long key, int id) {
++		HashSet<Integer> ids = deleted.get(key);
++		if (ids == null) {
++			return false;
++		}
++		synchronized (ids) {
++			return ids.contains(id);
++		}
++	}
++
++	// Runs on the storage queue, once the database is open.
++	public void load(SQLiteDatabase database) {
++		deleted.clear();
++		SQLiteCursor cursor = null;
++		try {
++			database.executeFast("CREATE TABLE IF NOT EXISTS dargram_deleted(uid INTEGER, mid INTEGER, PRIMARY KEY(uid, mid))").stepThis().dispose();
++			cursor = database.queryFinalized("SELECT uid, mid FROM dargram_deleted");
++			while (cursor.next()) {
++				add(cursor.longValue(0), cursor.intValue(1));
++			}
++		} catch (Exception e) {
++			FileLog.e(e);
++		} finally {
++			if (cursor != null) {
++				cursor.dispose();
++			}
++		}
++	}
++
++	public void clear() {
++		deleted.clear();
++	}
++
++	private void add(long key, int id) {
++		HashSet<Integer> ids = deleted.get(key);
++		if (ids == null) {
++			ids = new HashSet<>();
++			HashSet<Integer> old = deleted.putIfAbsent(key, ids);
++			if (old != null) {
++				ids = old;
++			}
++		}
++		synchronized (ids) {
++			ids.add(id);
++		}
++	}
++
++	// Marks the messages instead of deleting them. Call from any thread.
++	public void markDeleted(long key, ArrayList<Integer> ids) {
++		if (ids == null || ids.isEmpty()) {
++			return;
++		}
++		final ArrayList<Integer> marked = new ArrayList<>(ids);
++		for (int i = 0; i < marked.size(); i++) {
++			add(key, marked.get(i));
++		}
++		MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
++		storage.getStorageQueue().postRunnable(() -> {
++			SQLitePreparedStatement state = null;
++			try {
++				SQLiteDatabase database = storage.getDatabase();
++				if (database == null) {
++					return;
++				}
++				state = database.executeFast("REPLACE INTO dargram_deleted VALUES(?, ?)");
++				for (int i = 0; i < marked.size(); i++) {
++					state.requery();
++					state.bindLong(1, key);
++					state.bindInteger(2, marked.get(i));
++					state.step();
++				}
++			} catch (Exception e) {
++				FileLog.e(e);
++			} finally {
++				if (state != null) {
++					state.dispose();
++				}
++			}
++		});
++		AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dargramMessagesDeleted, key, marked));
++	}
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/DarGramSettings.java b/TMessagesProj/src/main/java/org/telegram/messenger/DarGramSettings.java
+new file mode 100644
+index 0000000..96ec73e
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/DarGramSettings.java
+@@ -0,0 +1,75 @@
++package org.telegram.messenger;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++public class DarGramSettings {
++
++	private static final String PREFS_NAME = "dargram_settings";
++
++	public static final String KEY_KEEP_DELETED = "keep_deleted";
++	public static final String KEY_HIDE_READ = "hide_read";
++	public static final String KEY_HIDE_TYPING = "hide_typing";
++	public static final String KEY_FORWARD_NO_AUTHOR = "forward_no_author";
++	public static final String KEY_HIDE_STORIES = "hide_stories";
++	public static final String KEY_HIDE_PREMIUM = "hide_premium";
++	public static final String KEY_HIDE_SPONSORED = "hide_sponsored";
++
++	public static boolean keepDeleted = true;
++	public static boolean hideRead = false;
++	public static boolean hideTyping = false;
++	public static boolean forwardNoAuthor = true;
++	public static boolean hideStories = false;
++	public static boolean hidePremium = false;
++	public static boolean hideSponsored = false;
++
++	private static boolean loaded;
++
++	public static void load() {
++		if (loaded || ApplicationLoader.applicationContext == null) {
++			return;
++		}
++		SharedPreferences preferences = getPreferences();
++		keepDeleted = preferences.getBoolean(KEY_KEEP_DELETED, true);
++		hideRead = preferences.getBoolean(KEY_HIDE_READ, false);
++		hideTyping = preferences.getBoolean(KEY_HIDE_TYPING, false);
++		forwardNoAuthor = preferences.getBoolean(KEY_FORWARD_NO_AUTHOR, true);
++		hideStories = preferences.getBoolean(KEY_HIDE_STORIES, false);
++		hidePremium = preferences.getBoolean(KEY_HIDE_PREMIUM, false);
++		hideSponsored = preferences.getBoolean(KEY_HIDE_SPONSORED, false);
++		loaded = true;
++	}
++
++	public static boolean get(String key) {
++		load();
++		switch (key) {
++			case KEY_KEEP_DELETED: return keepDeleted;
++			case KEY_HIDE_READ: return hideRead;
++			case KEY_HIDE_TYPING: return hideTyping;
++			case KEY_FORWARD_NO_AUTHOR: return forwardNoAuthor;
++			case KEY_HIDE_STORIES: return hideStories;
++			case KEY_HIDE_PREMIUM: return hidePremium;
++			case KEY_HIDE_SPONSORED: return hideSponsored;
++		}
++		return false;
++	}
++
++	public static void set(String key, boolean value) {
++		load();
++		switch (key) {
++			case KEY_KEEP_DELETED: keepDeleted = value; break;
++			case KEY_HIDE_READ: hideRead = value; break;
++			case KEY_HIDE_TYPING: hideTyping = value; break;
++			case KEY_FORWARD_NO_AUTHOR: forwardNoAuthor = value; break;
++			case KEY_HIDE_STORIES: hideStories = value; break;
++			case KEY_HIDE_PREMIUM: hidePremium = value; break;
++			case KEY_HIDE_SPONSORED: hideSponsored = value; break;
++			default: return;
++		}
++		getPreferences().edit().putBoolean(key, value).apply();
++	}
++
++	private static SharedPreferences getPreferences() {
++		return ApplicationLoader.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
++	}
++}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java b/TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java
 index fae1442..4e2378e 100644
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java
@@ -116,6 +337,348 @@ index fae1442..4e2378e 100644
              value = localizationExternal.getByResNameOrResId(context, key, stringRes);
              if (value != null) {
                  return value;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagePreviewParams.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagePreviewParams.java
+index 2adb915..0d12022 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagePreviewParams.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagePreviewParams.java
+@@ -200,6 +200,7 @@ public class MessagePreviewParams {
+         this.isSecret = secret;
+         this.noforwards = secret || noforwards;
+         this.monoforum = monoforum;
++        this.hideForwardSendersName = DarGramSettings.forwardNoAuthor;
+     }
+ 
+     public void updateReply(MessageObject replyMessageObject, MessageObject.GroupedMessages group, long dialogId, ChatActivity.ReplyQuote replyQuote) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+index 5e8a3a7..8eeb740 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+@@ -9519,6 +9519,9 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     public boolean sendTyping(long dialogId, long threadMsgId, int action, String emojicon, int classGuid) {
++        if (DarGramSettings.hideTyping) {
++            return false;
++        }
+         if (action < 0 || action >= sendingTypings.length || dialogId == 0) {
+             return false;
+         }
+@@ -12725,6 +12728,9 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     private void completeReadTask(ReadTask task) {
++        if (DarGramSettings.hideRead) {
++            return;
++        }
+         if (task.replyId != 0 && task.monoForumPeerId == 0) {
+             TLRPC.TL_messages_readDiscussion req = new TLRPC.TL_messages_readDiscussion();
+             req.msg_id = (int) task.replyId;
+@@ -15779,6 +15785,10 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     protected void deleteMessagesByPush(long dialogId, ArrayList<Integer> ids, long channelId) {
++        if (DarGramSettings.keepDeleted) {
++            DarGramDeleted.getInstance(currentAccount).markDeleted(channelId != 0 ? -channelId : 0, ids);
++            return;
++        }
+         getMessagesStorage().getStorageQueue().postRunnable(() -> {
+             AndroidUtilities.runOnUIThread(() -> {
+                 getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, ids, channelId, false);
+@@ -17039,6 +17049,10 @@ public class MessagesController extends BaseController implements NotificationCe
+                 dialogs_read_outbox_max.put(dialogId, Math.max(value, update.max_id));
+             } else if (baseUpdate instanceof TL_update.TL_updateDeleteMessages) {
+                 TL_update.TL_updateDeleteMessages update = (TL_update.TL_updateDeleteMessages) baseUpdate;
++                if (DarGramSettings.keepDeleted) {
++                    DarGramDeleted.getInstance(currentAccount).markDeleted(0, update.messages);
++                    continue;
++                }
+                 if (deletedMessages == null) {
+                     deletedMessages = new LongSparseArray<>();
+                 }
+@@ -17569,6 +17583,10 @@ public class MessagesController extends BaseController implements NotificationCe
+                 if (BuildVars.LOGS_ENABLED) {
+                     FileLog.d(baseUpdate + " channelId = " + update.channel_id);
+                 }
++                if (DarGramSettings.keepDeleted) {
++                    DarGramDeleted.getInstance(currentAccount).markDeleted(-update.channel_id, update.messages);
++                    continue;
++                }
+                 if (deletedMessages == null) {
+                     deletedMessages = new LongSparseArray<>();
+                 }
+@@ -19904,6 +19922,9 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     public SponsoredMessagesInfo getSponsoredMessages(long dialogId) {
++        if (DarGramSettings.hideSponsored) {
++            return null;
++        }
+         SponsoredMessagesInfo info = sponsoredMessages.get(dialogId);
+         if (info != null && (info.loading || Math.abs(SystemClock.elapsedRealtime() - info.loadTime) <= 5 * 60 * 1000)) {
+             return info;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
+index f6c12ca..6fac45f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
+@@ -416,6 +416,9 @@ public class MessagesStorage extends BaseController {
+         loadDialogFilters();
+         loadUnreadMessages();
+         loadPendingTasks();
++        if (database != null) {
++            DarGramDeleted.getInstance(currentAccount).load(database);
++        }
+         try {
+             openSync.countDown();
+         } catch (Throwable ignore) {
+@@ -1245,6 +1248,7 @@ public class MessagesStorage extends BaseController {
+     }
+ 
+     private void cleanupInternal(boolean deleteFiles) {
++        DarGramDeleted.getInstance(currentAccount).clear();
+         if (deleteFiles) {
+             reset();
+         } else {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java
+index fa83b58..05f7dfc 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java
+@@ -43,6 +43,7 @@ public class NotificationCenter {
+     public static final int closeChatActivity = totalEvents++;
+     public static final int closeProfileActivity = totalEvents++;
+     public static final int messagesDeleted = totalEvents++;
++    public static final int dargramMessagesDeleted = totalEvents++;
+     public static final int historyCleared = totalEvents++;
+     public static final int messagesRead = totalEvents++;
+     public static final int threadMessagesRead = totalEvents++;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java b/TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java
+index d3f942b..7204b32 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/video/VideoAds.java
+@@ -36,6 +36,7 @@ import org.aspectj.lang.annotation.AdviceName;
+ import org.telegram.messenger.AndroidUtilities;
+ import org.telegram.messenger.ApplicationLoader;
+ import org.telegram.messenger.BuildVars;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.FileLoader;
+ import org.telegram.messenger.ImageLocation;
+ import org.telegram.messenger.LocaleController;
+@@ -195,6 +196,7 @@ public static VideoAds make(
+     private boolean loading, loaded;
+     private void load() {
+         if (loading || loaded) return;
++        if (DarGramSettings.hideSponsored) return;
+ 
+         if (UserConfig.getInstance(currentAccount).isPremium() && MessagesController.getInstance(currentAccount).isSponsoredDisabled()) {
+             return;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java b/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java
+index a96c7d9..6a640ab 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java
+@@ -116,6 +116,7 @@ import org.telegram.utils.file.pkpass.PkPassCard;
+ import org.telegram.utils.file.pkpass.PkPassLoader;
+ import org.telegram.utils.twidget.WidgetSandboxTheme;
+ import org.telegram.messenger.ContactsController;
++import org.telegram.messenger.DarGramDeleted;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.DocumentObject;
+ import org.telegram.messenger.DownloadController;
+@@ -15659,6 +15660,18 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
+         return LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);
+     }
+ 
++    private boolean isDarGramDeleted(MessageObject messageObject) {
++        if (currentPosition == null || currentMessagesGroup == null || currentMessagesGroup.messages.isEmpty()) {
++            return DarGramDeleted.isDeleted(messageObject);
++        }
++        for (int a = 0, size = currentMessagesGroup.messages.size(); a < size; a++) {
++            if (DarGramDeleted.isDeleted(currentMessagesGroup.messages.get(a))) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     void measureTime(MessageObject messageObject) {
+         CharSequence signString;
+         MessageObject primaryMessageObject = getPrimaryMessageObject();
+@@ -15726,6 +15739,9 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
+             }
+         }
+         timeString = timeString(currentMessageObject, messageObject, edited, currentMessagesGroup != null ? currentMessagesGroup.getMaxEditDate() : messageObject.messageOwner.edit_date);
++        if (!TextUtils.isEmpty(timeString) && isDarGramDeleted(messageObject)) {
++            timeString = getString(R.string.DarGramDeletedMessage) + " " + timeString;
++        }
+         if (currentMessageObject.messageOwner.video_processing_pending) {
+             timeString = formatString(R.string.ScheduledTimeApprox, timeString);
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+index 64cc01d..a98fe16 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+@@ -159,6 +159,8 @@ import org.telegram.messenger.ChatObject;
+ import org.telegram.messenger.ChatThemeController;
+ import org.telegram.utils.code.highlight.CodeHighlighting;
+ import org.telegram.messenger.ContactsController;
++import org.telegram.messenger.DarGramDeleted;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.DocumentObject;
+ import org.telegram.messenger.DownloadController;
+@@ -2964,6 +2966,7 @@ public class ChatActivity extends BaseFragment implements
+             .add(NotificationCenter.didLoadSendAsPeers)
+             .add(NotificationCenter.closeChatActivity)
+             .add(NotificationCenter.messagesDeleted)
++            .add(NotificationCenter.dargramMessagesDeleted)
+             .add(NotificationCenter.historyCleared)
+             .add(NotificationCenter.messageReceivedByServer)
+             .add(NotificationCenter.messageReceivedByAck)
+@@ -14773,7 +14776,7 @@ public class ChatActivity extends BaseFragment implements
+                 SendMessagesHelper.getInstance(currentAccount).sendMessage(params);
+                 caption = null;
+             }
+-            getSendMessagesHelper().sendMessage(fmessages, dialog_id, false, false, true, 0, 0, null, -1, payStars, getSendMonoForumPeerId(), getSendMessageSuggestionParams());
++            getSendMessagesHelper().sendMessage(fmessages, dialog_id, DarGramSettings.forwardNoAuthor, false, true, 0, 0, null, -1, payStars, getSendMonoForumPeerId(), getSendMessageSuggestionParams());
+             SendMessagesHelper.prepareSendingDocuments(getAccountInstance(), files, files, null, caption, captionEntities, null, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, editingMessageObject, notify, scheduleDate, scheduleRepeatPeriod, null, getMessageChatSendParams(), effectId, invertMedia, payStars, getSendMonoForumPeerId(), getSendMessageSuggestionParams());
+             afterMessageSend();
+         }
+@@ -23634,6 +23637,17 @@ public class ChatActivity extends BaseFragment implements
+             if (updated && chatAdapter != null) {
+                 chatAdapter.notifyDataSetChanged(false);
+             }
++        } else if (id == NotificationCenter.dargramMessagesDeleted) {
++            ArrayList<Integer> ids = (ArrayList<Integer>) args[1];
++            for (int a = 0; a < 2; a++) {
++                for (int i = 0; i < ids.size(); i++) {
++                    MessageObject messageObject = messagesDict[a].get(ids.get(i));
++                    if (messageObject != null && DarGramDeleted.isDeleted(messageObject)) {
++                        messageObject.forceUpdate = true;
++                        updateMessageAnimated(messageObject, false);
++                    }
++                }
++            }
+         } else if (id == NotificationCenter.messagesDeleted) {
+             boolean scheduled = (Boolean) args[2];
+             if (scheduled != (chatMode == MODE_SCHEDULED)) {
+@@ -36164,7 +36178,7 @@ public class ChatActivity extends BaseFragment implements
+                         params.suggestionParams = messageSuggestionParams;
+                         getSendMessagesHelper().sendMessage(params);
+                     }
+-                    getSendMessagesHelper().sendMessage(fmessages, did, false, false, notify, scheduleDate, scheduleRepeatPeriod, null, -1, price == null ? 0 : price, getSendMonoForumPeerId(), getSendMessageSuggestionParams());
++                    getSendMessagesHelper().sendMessage(fmessages, did, DarGramSettings.forwardNoAuthor, false, notify, scheduleDate, scheduleRepeatPeriod, null, -1, price == null ? 0 : price, getSendMonoForumPeerId(), getSendMessageSuggestionParams());
+                 }
+                 fragment.finishFragment();
+                 createUndoView();
+@@ -41007,7 +41021,7 @@ public class ChatActivity extends BaseFragment implements
+             final boolean isSavedMessages = did == UserConfig.getInstance(UserConfig.selectedAccount).clientUserId;
+             final ArrayList<MessageObject> finalArrayList = arrayList;
+             Runnable delayedRunnalble = () -> {
+-                int result = SendMessagesHelper.getInstance(currentAccount).sendMessage(finalArrayList, did, false, false, true, 0, 0, null, -1, 0, getSendMonoForumPeerId(), getSendMessageSuggestionParams());
++                int result = SendMessagesHelper.getInstance(currentAccount).sendMessage(finalArrayList, did, DarGramSettings.forwardNoAuthor, false, true, 0, 0, null, -1, 0, getSendMonoForumPeerId(), getSendMessageSuggestionParams());
+                 AlertsCreator.showSendMediaAlert(result, ChatActivity.this, null);
+             };
+ 
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/AudioPlayerAlert.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/AudioPlayerAlert.java
+index 3fa7042..52bce1f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/AudioPlayerAlert.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/AudioPlayerAlert.java
+@@ -74,6 +74,7 @@ import org.telegram.messenger.AndroidUtilities;
+ import org.telegram.messenger.ApplicationLoader;
+ import org.telegram.messenger.BuildVars;
+ import org.telegram.messenger.ContactsController;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.DownloadController;
+ import org.telegram.messenger.FileLoader;
+@@ -3100,7 +3101,7 @@ public class AudioPlayerAlert extends BottomSheet implements NotificationCenter.
+             document = null;
+         }
+         if (fmessages != null) {
+-            SendMessagesHelper.getInstance(currentAccount).sendMessage(fmessages, dialogId, false, false, true, 0, 0);
++            SendMessagesHelper.getInstance(currentAccount).sendMessage(fmessages, dialogId, DarGramSettings.forwardNoAuthor, false, true, 0, 0);
+         } else {
+             SendMessagesHelper.getInstance(currentAccount).sendMessage(SendMessagesHelper.SendMessageParams.of(document, null, messageObject.messageOwner.attachPath, dialogId, null, null, null, null, null, null, true, 0, 0, 0, savedMusicList, null, false, false));
+         }
+@@ -3149,7 +3150,7 @@ public class AudioPlayerAlert extends BottomSheet implements NotificationCenter.
+                         SendMessagesHelper.getInstance(currentAccount).sendMessage(SendMessagesHelper.SendMessageParams.of(message.toString(), did, null, null, null, true, null, null, null, true, 0, 0, null, false));
+                     }
+                     if (fmessages != null) {
+-                        SendMessagesHelper.getInstance(currentAccount).sendMessage(fmessages, did, false, false, true, 0, 0);
++                        SendMessagesHelper.getInstance(currentAccount).sendMessage(fmessages, did, DarGramSettings.forwardNoAuthor, false, true, 0, 0);
+                     } else {
+                         SendMessagesHelper.getInstance(currentAccount).sendMessage(SendMessagesHelper.SendMessageParams.of(document, null, messageObject.messageOwner.attachPath, did, null, null, null, null, null, null, notify, scheduleDate, 0, 0, savedMusicList, null, false, false));
+                     }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
+index a392130..9fb007a 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
+@@ -34,6 +34,7 @@ import androidx.recyclerview.widget.RecyclerView;
+ import org.telegram.messenger.AccountInstance;
+ import org.telegram.messenger.AndroidUtilities;
+ import org.telegram.messenger.ChatObject;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.LocaleController;
+ import org.telegram.messenger.MessageObject;
+@@ -996,7 +997,7 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
+                         if (message != null) {
+                             AccountInstance.getInstance(currentAccount).getSendMessagesHelper().sendMessage(SendMessagesHelper.SendMessageParams.of(message.toString(), did, null, null, null, true, null, null, null, true, 0, 0, null, false));
+                         }
+-                        AccountInstance.getInstance(currentAccount).getSendMessagesHelper().sendMessage(fmessages, did, false,false, true, 0, 0);
++                        AccountInstance.getInstance(currentAccount).getSendMessagesHelper().sendMessage(fmessages, did, DarGramSettings.forwardNoAuthor,false, true, 0, 0);
+                     }
+                     fragment1.finishFragment();
+                 } else {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
+index d5bfb6e..9e12813 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
+@@ -73,6 +73,7 @@ import org.telegram.messenger.ApplicationLoader;
+ import org.telegram.messenger.BotWebViewVibrationEffect;
+ import org.telegram.messenger.ChatObject;
+ import org.telegram.messenger.ContactsController;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.FileLog;
+ import org.telegram.messenger.LiteMode;
+@@ -2218,7 +2219,7 @@ public class ShareAlert extends BottomSheet implements NotificationCenter.Notifi
+         return containerView.getMeasuredHeight() - containerViewTop;
+     }
+ 
+-    private boolean showSendersName = true;
++    private boolean showSendersName = !DarGramSettings.forwardNoAuthor;
+     private ActionBarPopupWindow sendPopupWindow;
+     private boolean onSendLongClick(View view) {
+         if (parentActivity == null) {
+@@ -2261,7 +2262,7 @@ public class ShareAlert extends BottomSheet implements NotificationCenter.Notifi
+             }
+             sendPopupLayout1.addView(showSendersNameView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48));
+             showSendersNameView.setTextAndIcon(false ? LocaleController.getString(R.string.ShowSenderNames) : LocaleController.getString(R.string.ShowSendersName), 0);
+-            showSendersNameView.setChecked(showSendersName = true);
++            showSendersNameView.setChecked(showSendersName = !DarGramSettings.forwardNoAuthor);
+ 
+             ActionBarMenuSubItem hideSendersNameView = new ActionBarMenuSubItem(getContext(), true, false, true, resourcesProvider);
+             if (darkTheme) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
+index 08f09ab..c6258f5 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
+@@ -81,6 +81,7 @@ import org.telegram.messenger.AndroidUtilities;
+ import org.telegram.messenger.AnimationNotificationsLocker;
+ import org.telegram.messenger.ApplicationLoader;
+ import org.telegram.messenger.ChatObject;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.FileLoader;
+ import org.telegram.messenger.FileLog;
+@@ -5263,7 +5264,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+                         if (message != null) {
+                             profileActivity.getSendMessagesHelper().sendMessage(SendMessagesHelper.SendMessageParams.of(message.toString(), did, null, null, null, true, null, null, null, true, 0, 0, null, false));
+                         }
+-                        profileActivity.getSendMessagesHelper().sendMessage(fmessages, did, false, false, true, 0, 0);
++                        profileActivity.getSendMessagesHelper().sendMessage(fmessages, did, DarGramSettings.forwardNoAuthor, false, true, 0, 0);
+                     }
+                     fragment1.finishFragment();
+                     UndoView undoView = null;
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/DarGramApiActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/DarGramApiActivity.java
 new file mode 100644
 index 0000000..455625a
@@ -386,6 +949,141 @@ index 0000000..455625a
 +		);
 +	}
 +}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/DarGramSettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/DarGramSettingsActivity.java
+new file mode 100644
+index 0000000..01b593c
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/ui/DarGramSettingsActivity.java
+@@ -0,0 +1,105 @@
++package org.telegram.ui;
++
++import static org.telegram.messenger.LocaleController.getString;
++
++import android.content.Context;
++import android.view.View;
++
++import org.telegram.messenger.DarGramSettings;
++import org.telegram.messenger.NotificationCenter;
++import org.telegram.messenger.R;
++import org.telegram.messenger.UserConfig;
++import org.telegram.ui.Components.RecyclerListView;
++import org.telegram.ui.Components.UItem;
++import org.telegram.ui.Components.UniversalAdapter;
++import org.telegram.ui.Components.UniversalFragment;
++
++import java.util.ArrayList;
++
++public class DarGramSettingsActivity extends UniversalFragment {
++
++	private static final int ID_KEEP_DELETED = 1;
++	private static final int ID_FORWARD_NO_AUTHOR = 2;
++	private static final int ID_HIDE_READ = 3;
++	private static final int ID_HIDE_TYPING = 4;
++	private static final int ID_HIDE_STORIES = 5;
++	private static final int ID_HIDE_PREMIUM = 6;
++	private static final int ID_HIDE_SPONSORED = 7;
++
++	@Override
++	protected boolean useSimpleActionBar() {
++		return true;
++	}
++
++	@Override
++	public View createView(Context context) {
++		setHasOwnBackground(true);
++		fragmentView = super.createView(context);
++		listView.setSections();
++		listView.setSectionsDrawBackground(true);
++		return fragmentView;
++	}
++
++	@Override
++	protected RecyclerListView getListViewForSimpleGlass() {
++		return listView;
++	}
++
++	@Override
++	public boolean isSupportEdgeToEdge() {
++		return true;
++	}
++
++	@Override
++	protected CharSequence getTitle() {
++		return getString(R.string.DarGramSettings);
++	}
++
++	@Override
++	protected void fillItems(ArrayList<UItem> items, UniversalAdapter adapter) {
++		items.add(UItem.asHeader(getString(R.string.DarGramSettingsMessages)));
++		items.add(UItem.asCheck(ID_KEEP_DELETED, getString(R.string.DarGramKeepDeleted)).setChecked(DarGramSettings.keepDeleted));
++		items.add(UItem.asCheck(ID_FORWARD_NO_AUTHOR, getString(R.string.DarGramForwardNoAuthor)).setChecked(DarGramSettings.forwardNoAuthor));
++		items.add(UItem.asShadow(getString(R.string.DarGramSettingsMessagesInfo)));
++
++		items.add(UItem.asHeader(getString(R.string.DarGramSettingsPrivacy)));
++		items.add(UItem.asCheck(ID_HIDE_READ, getString(R.string.DarGramHideRead)).setChecked(DarGramSettings.hideRead));
++		items.add(UItem.asCheck(ID_HIDE_TYPING, getString(R.string.DarGramHideTyping)).setChecked(DarGramSettings.hideTyping));
++		items.add(UItem.asShadow(getString(R.string.DarGramSettingsPrivacyInfo)));
++
++		items.add(UItem.asHeader(getString(R.string.DarGramSettingsFeed)));
++		items.add(UItem.asCheck(ID_HIDE_STORIES, getString(R.string.DarGramHideStories)).setChecked(DarGramSettings.hideStories));
++		items.add(UItem.asCheck(ID_HIDE_PREMIUM, getString(R.string.DarGramHidePremium)).setChecked(DarGramSettings.hidePremium));
++		items.add(UItem.asCheck(ID_HIDE_SPONSORED, getString(R.string.DarGramHideSponsored)).setChecked(DarGramSettings.hideSponsored));
++		items.add(UItem.asShadow(null));
++	}
++
++	@Override
++	protected void onClick(UItem item, View view, int position, float x, float y) {
++		final String key;
++		switch (item.id) {
++			case ID_KEEP_DELETED: key = DarGramSettings.KEY_KEEP_DELETED; break;
++			case ID_FORWARD_NO_AUTHOR: key = DarGramSettings.KEY_FORWARD_NO_AUTHOR; break;
++			case ID_HIDE_READ: key = DarGramSettings.KEY_HIDE_READ; break;
++			case ID_HIDE_TYPING: key = DarGramSettings.KEY_HIDE_TYPING; break;
++			case ID_HIDE_STORIES: key = DarGramSettings.KEY_HIDE_STORIES; break;
++			case ID_HIDE_PREMIUM: key = DarGramSettings.KEY_HIDE_PREMIUM; break;
++			case ID_HIDE_SPONSORED: key = DarGramSettings.KEY_HIDE_SPONSORED; break;
++			default: return;
++		}
++		DarGramSettings.set(key, !DarGramSettings.get(key));
++		if (item.id == ID_HIDE_STORIES) {
++			for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
++				if (UserConfig.getInstance(a).isClientActivated()) {
++					NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.storiesUpdated);
++				}
++			}
++		}
++		listView.adapter.update(true);
++	}
++
++	@Override
++	protected boolean onLongClick(UItem item, View view, int position, float x, float y) {
++		return false;
++	}
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java
+index c986ae7..672e108 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java
+@@ -106,6 +106,7 @@ import org.telegram.messenger.BotWebViewVibrationEffect;
+ import org.telegram.messenger.BuildVars;
+ import org.telegram.messenger.ChatObject;
+ import org.telegram.messenger.ContactsController;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.Emoji;
+ import org.telegram.messenger.FileLoader;
+@@ -12675,9 +12676,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
+         if (StoryRecorder.isVisible() || (getLastStoryViewer() != null && getLastStoryViewer().isFullyVisible())) {
+             animated = false;
+         }
+-        boolean onlySelfStories = !isArchive() && getStoriesController().hasOnlySelfStories();
++        boolean onlySelfStories = !DarGramSettings.hideStories && !isArchive() && getStoriesController().hasOnlySelfStories();
+         boolean newVisibility;
+-        if (communityId != 0) {
++        if (communityId != 0 || DarGramSettings.hideStories) {
+             newVisibility = false;
+         } else if (isArchive()) {
+             newVisibility = !getStoriesController().getHiddenList().isEmpty();
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
 index 52638cf..0234de7 100644
 --- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
@@ -408,6 +1106,159 @@ index 52638cf..0234de7 100644
          if (LoginActivity.loadCurrentState(false, currentAccount).getInt("currentViewNum", 0) != 0) {
              return new LoginActivity();
          }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/NewsAds.java b/TMessagesProj/src/main/java/org/telegram/ui/NewsAds.java
+index f18842b..935428b 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/NewsAds.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/NewsAds.java
+@@ -7,6 +7,7 @@ import android.graphics.Bitmap;
+ import android.net.Uri;
+ 
+ import org.telegram.messenger.AndroidUtilities;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.Utilities;
+ import org.telegram.messenger.browser.Browser;
+@@ -116,6 +117,7 @@ public class NewsAds {
+         /** Asks for more ads, unless some wait, a request runs or the server had none this session. */
+         public void load(int classGuid, Runnable onLoaded) {
+             if (loading || exhausted || !pending.isEmpty()) return;
++            if (DarGramSettings.hideSponsored) return;
+             loading = true;
+             TL_feed.TL_feed_getSponsoredMessages req = new TL_feed.TL_feed_getSponsoredMessages();
+             req.for_you = forYou;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java b/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java
+index cf5884d..3472b70 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java
+@@ -165,6 +165,7 @@ import org.telegram.messenger.BringAppForegroundService;
+ import org.telegram.messenger.BuildVars;
+ import org.telegram.messenger.ChatObject;
+ import org.telegram.messenger.ContactsController;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.DownloadController;
+ import org.telegram.messenger.Emoji;
+@@ -5350,7 +5351,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
+                                     if (message != null) {
+                                         SendMessagesHelper.getInstance(currentAccount).sendMessage(SendMessagesHelper.SendMessageParams.of(message.toString(), did, null, null, null, true, null, null, null, true, 0, 0, null, false));
+                                     }
+-                                    SendMessagesHelper.getInstance(currentAccount).sendMessage(fmessages, did, false, false, true, 0, 0);
++                                    SendMessagesHelper.getInstance(currentAccount).sendMessage(fmessages, did, DarGramSettings.forwardNoAuthor, false, true, 0, 0);
+                                 }
+                                 fragment1.finishFragment();
+                                 if (parentChatActivityFinal != null) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+index 9c844fe..847720c 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+@@ -142,6 +142,7 @@ import org.telegram.messenger.BuildVars;
+ import org.telegram.messenger.ChatObject;
+ import org.telegram.messenger.ChatThemeController;
+ import org.telegram.messenger.ContactsController;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.DocumentObject;
+ import org.telegram.messenger.Emoji;
+@@ -11699,7 +11700,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                 devicesRow = rowCount++;
+                 languageRow = rowCount++;
+                 devicesSectionRow = rowCount++;
+-                if (!getMessagesController().premiumFeaturesBlocked()) {
++                if (!getMessagesController().premiumFeaturesBlocked() && !DarGramSettings.hidePremium) {
+                     premiumRow = rowCount++;
+                 }
+                 if (getMessagesController().starsPurchaseAvailable()) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+index 6c90195..3fc9173 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+@@ -68,6 +68,7 @@ import org.telegram.messenger.AuthTokensHelper;
+ import org.telegram.messenger.BirthdayController;
+ import org.telegram.messenger.BuildVars;
+ import org.telegram.messenger.ChatThemeController;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.Emoji;
+ import org.telegram.messenger.FileLoader;
+ import org.telegram.messenger.FileLog;
+@@ -803,6 +804,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+         items.add(SettingCell.Factory.of(8, IconBackgroundColors.CYAN.top, IconBackgroundColors.CYAN.bottom, R.drawable.settings_devices, getString(R.string.SettingsDevices), getString(R.string.SettingsDevicesInfo)));
+         items.add(SettingCell.Factory.of(9, IconBackgroundColors.ORANGE_DEEP.top, IconBackgroundColors.ORANGE_DEEP.bottom, R.drawable.settings_power, getString(R.string.SettingsPowerSaving), getString(R.string.SettingsPowerSavingInfo)));
+         items.add(SettingCell.Factory.of(10, IconBackgroundColors.PURPLE.top, IconBackgroundColors.PURPLE.bottom, R.drawable.settings_language, getString(R.string.SettingsLanguage), LocaleController.getCurrentLanguageName()));
++        items.add(SettingCell.Factory.of(30, IconBackgroundColors.BLUE_LIGHT.top, IconBackgroundColors.BLUE_LIGHT.bottom, R.drawable.settings_features, getString(R.string.DarGramSettings), getString(R.string.DarGramSettingsInfo)));
+ 
+         items.add(UItem.asShadow(null));
+         if (!walletAbove && getMessagesController().config.walletAvailable.get()) {
+@@ -811,7 +813,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+             items.add(UItem.asShadow(null));
+         }
+ 
+-        if (!getMessagesController().premiumFeaturesBlocked()) {
++        if (!getMessagesController().premiumFeaturesBlocked() && !DarGramSettings.hidePremium) {
+             items.add(SettingCell.Factory.of(11, 0xFFB659FF, 0xFF617CFF, R.drawable.settings_premium, getString(R.string.TelegramPremium)));
+         }
+         if (getMessagesController().starsPurchaseAvailable()) {
+@@ -934,6 +936,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+             case 10:
+                 presentSettingFragment(new LanguageSelectActivity());
+                 break;
++            case 30:
++                presentSettingFragment(new DarGramSettingsActivity());
++                break;
+ 
+             case 11:
+                 presentSettingFragment(new PremiumPreviewFragment("settings"));
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
+index 3e0b6b5..d7a44ca 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
+@@ -20,6 +20,7 @@ import org.telegram.messenger.AndroidUtilities;
+ import org.telegram.messenger.ApplicationLoader;
+ import org.telegram.messenger.BuildVars;
+ import org.telegram.messenger.ChatObject;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.DownloadController;
+ import org.telegram.messenger.DownloadSpeedEstimator;
+@@ -248,7 +249,7 @@ public class StoriesController {
+     }
+ 
+     public boolean hasStories(long dialogId) {
+-        if (dialogId == 0) {
++        if (dialogId == 0 || DarGramSettings.hideStories) {
+             return false;
+         }
+         if (hasUploadingStories(dialogId)) {
+@@ -281,6 +282,9 @@ public class StoriesController {
+     }
+ 
+     public boolean hasStories() {
++        if (DarGramSettings.hideStories) {
++            return false;
++        }
+         return (dialogListStories != null && dialogListStories.size() > 0) || hasSelfStories();
+     }
+ 
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesUtilities.java b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesUtilities.java
+index 55a1192..5f17347 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesUtilities.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesUtilities.java
+@@ -34,6 +34,7 @@ import androidx.recyclerview.widget.RecyclerView;
+ 
+ import org.telegram.messenger.AndroidUtilities;
+ import org.telegram.messenger.ChatObject;
++import org.telegram.messenger.DarGramSettings;
+ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.FileLoader;
+ import org.telegram.messenger.FileLog;
+@@ -557,7 +558,7 @@ public class StoriesUtilities {
+     }
+ 
+     public static int getPredictiveUnreadState(StoriesController storiesController, long dialogId) {
+-        if (dialogId == 0) {
++        if (dialogId == 0 || DarGramSettings.hideStories) {
+             return STATE_EMPTY;
+         }
+         if (dialogId > 0) {
 diff --git a/TMessagesProj/src/main/res/values-ar/strings.xml b/TMessagesProj/src/main/res/values-ar/strings.xml
 index 8b87004..f9617af 100644
 --- a/TMessagesProj/src/main/res/values-ar/strings.xml
@@ -507,7 +1358,7 @@ index 03d0ba3..2eae3e4 100644
      <string name="English">Inglês</string>
      <string name="LanguageNameInEnglish">Portuguese (Brazil)</string>
 diff --git a/TMessagesProj/src/main/res/values-ru/strings.xml b/TMessagesProj/src/main/res/values-ru/strings.xml
-index 24c5629..9e56655 100644
+index 24c5629..528727f 100644
 --- a/TMessagesProj/src/main/res/values-ru/strings.xml
 +++ b/TMessagesProj/src/main/res/values-ru/strings.xml
 @@ -1,7 +1,7 @@
@@ -520,7 +1371,7 @@ index 24c5629..9e56655 100644
      <string name="LanguageName">Русский</string>
      <string name="English">Английский</string>
      <string name="LanguageNameInEnglish">Russian</string>
-@@ -263,4 +263,8 @@
+@@ -263,4 +263,23 @@
      <string name="RemindTodayAt">\'Отправить сегодня в\' HH:mm</string>
      <string name="RemindDayAt">\'Отправить\' d MMM \'в\' HH:mm</string>
      <string name="RemindDayYearAt">\'Напомнить\' d MMM yyyy \'в\' HH:mm</string>
@@ -528,6 +1379,21 @@ index 24c5629..9e56655 100644
 +    <string name="DarGramApiText">Введите api_id и api_hash вашего приложения. Их можно получить на **my.telegram.org**.</string>
 +    <string name="DarGramApiId">App ID</string>
 +    <string name="DarGramApiHash">App hash</string>
++    <string name="DarGramSettings">DarGram</string>
++    <string name="DarGramSettingsInfo">Удалённые, приватность, лента</string>
++    <string name="DarGramSettingsMessages">Сообщения</string>
++    <string name="DarGramKeepDeleted">Сохранять удалённые сообщения</string>
++    <string name="DarGramForwardNoAuthor">Пересылать без автора</string>
++    <string name="DarGramSettingsMessagesInfo">Удалённые сообщения остаются в чате с пометкой «удалено» у времени. Пересланные сообщения отправляются без «Переслано от».</string>
++    <string name="DarGramSettingsPrivacy">Приватность</string>
++    <string name="DarGramHideRead">Скрывать «прочитано»</string>
++    <string name="DarGramHideTyping">Скрывать «печатает»</string>
++    <string name="DarGramSettingsPrivacyInfo">Прочитанные сообщения не отмечаются прочитанными у собеседника. Никто не видит, что вы печатаете или отправляете файл.</string>
++    <string name="DarGramSettingsFeed">Лента</string>
++    <string name="DarGramHideStories">Скрывать истории</string>
++    <string name="DarGramHidePremium">Скрывать кнопку Premium</string>
++    <string name="DarGramHideSponsored">Скрывать рекламу в каналах</string>
++    <string name="DarGramDeletedMessage">удалено</string>
  </resources>
 \ No newline at end of file
 diff --git a/TMessagesProj/src/main/res/values-uk/strings.xml b/TMessagesProj/src/main/res/values-uk/strings.xml
@@ -545,7 +1411,7 @@ index d468344..bb5a1a9 100644
      <string name="English">Англійська</string>
      <string name="LanguageNameInEnglish">Ukrainian</string>
 diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
-index da8c1b7..47cfd87 100644
+index da8c1b7..734f8b3 100644
 --- a/TMessagesProj/src/main/res/values/strings.xml
 +++ b/TMessagesProj/src/main/res/values/strings.xml
 @@ -1,7 +1,7 @@
@@ -558,7 +1424,7 @@ index da8c1b7..47cfd87 100644
      <string name="LanguageName">English</string>
      <string name="English">English</string>
      <string name="LanguageNameInEnglish">English</string>
-@@ -12175,4 +12175,8 @@
+@@ -12175,4 +12175,23 @@
      <string name="AdsInfoCompactLaunchTitle">Easy to Launch</string>
      <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
      <string name="AdsInfoCompactButton">Launch your Ad</string>
@@ -566,4 +1432,19 @@ index da8c1b7..47cfd87 100644
 +    <string name="DarGramApiText">Enter the api_id and api_hash of your app. You can get them at **my.telegram.org**.</string>
 +    <string name="DarGramApiId">App ID</string>
 +    <string name="DarGramApiHash">App hash</string>
++    <string name="DarGramSettings">DarGram</string>
++    <string name="DarGramSettingsInfo">Deleted messages, privacy, feed</string>
++    <string name="DarGramSettingsMessages">Messages</string>
++    <string name="DarGramKeepDeleted">Keep deleted messages</string>
++    <string name="DarGramForwardNoAuthor">Forward without author</string>
++    <string name="DarGramSettingsMessagesInfo">Deleted messages stay in the chat with the “deleted” mark next to the time. Forwarded messages are sent without “Forwarded from”.</string>
++    <string name="DarGramSettingsPrivacy">Privacy</string>
++    <string name="DarGramHideRead">Don\'t send read receipts</string>
++    <string name="DarGramHideTyping">Don\'t send typing status</string>
++    <string name="DarGramSettingsPrivacyInfo">Messages you read are not marked as read for others. Nobody sees that you are typing or sending media.</string>
++    <string name="DarGramSettingsFeed">Feed</string>
++    <string name="DarGramHideStories">Hide stories</string>
++    <string name="DarGramHidePremium">Hide the Premium button</string>
++    <string name="DarGramHideSponsored">Hide channel ads</string>
++    <string name="DarGramDeletedMessage">deleted</string>
  </resources>
