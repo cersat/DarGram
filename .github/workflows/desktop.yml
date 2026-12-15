@@ -8,6 +8,10 @@ on:
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   UPSTREAM_REPO: https://github.com/telegramdesktop/tdesktop.git
   # Telegram Desktop v7.5.3

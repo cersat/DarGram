@@ -8,6 +8,10 @@ on:
       - '.github/workflows/android.yml'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   UPSTREAM_REPO: https://github.com/DrKLO/Telegram.git
   # Telegram for Android 13.4.6 (7421)
