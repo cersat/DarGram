@@ -1,0 +1,569 @@
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+index 6898ab9..27189d9 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+@@ -305,6 +305,8 @@ public class ApplicationLoader extends Application {
+             return;
+         }
+ 
++        DarGramApi.load();
++
+         // AndroidUtilities must be initialized before FileLog
+         final String helloWorld = AndroidUtilities.getHelloWorld();
+ 
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+index c4a3632..80884ce 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+@@ -26,8 +26,9 @@ public class BuildVars {
+     public static boolean NO_SCOPED_STORAGE = Build.VERSION.SDK_INT <= 29;
+     public static String BUILD_VERSION_STRING = BuildConfig.BUILD_VERSION_STRING;
+ 
+-    public static int APP_ID = 4;
+-    public static String APP_HASH = "014b35b6184100b085b0d0572f9b5103";
++    // DarGram: api_id and api_hash are entered by the user on first launch, see DarGramApi
++    public static int APP_ID = 0;
++    public static String APP_HASH = "";
+ 
+     // SafetyNet key for Google Identity SDK, set it to empty to disable
+     public static String SAFETYNET_KEY = "AIzaSyDqt8P-7F7CPCseMkOiVRgb1LY8RN1bvH8";
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/DarGramApi.java b/TMessagesProj/src/main/java/org/telegram/messenger/DarGramApi.java
+new file mode 100644
+index 0000000..6a18b90
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/DarGramApi.java
+@@ -0,0 +1,68 @@
++package org.telegram.messenger;
++
++import android.app.Activity;
++import android.content.Context;
++import android.content.Intent;
++import android.content.SharedPreferences;
++
++public class DarGramApi {
++
++	private static final String PREFS_NAME = "dargram_api";
++	private static final String KEY_APP_ID = "app_id";
++	private static final String KEY_APP_HASH = "app_hash";
++
++	public static void load() {
++		if (ApplicationLoader.applicationContext == null) {
++			return;
++		}
++		SharedPreferences preferences = getPreferences();
++		int appId = preferences.getInt(KEY_APP_ID, 0);
++		String appHash = preferences.getString(KEY_APP_HASH, "");
++		if (isValid(appId, appHash)) {
++			BuildVars.APP_ID = appId;
++			BuildVars.APP_HASH = appHash;
++		}
++	}
++
++	public static boolean isSet() {
++		return isValid(BuildVars.APP_ID, BuildVars.APP_HASH);
++	}
++
++	public static boolean isValidAppId(int appId) {
++		return appId > 0;
++	}
++
++	public static boolean isValidAppHash(String appHash) {
++		return appHash != null && appHash.matches("[0-9a-fA-F]{32}");
++	}
++
++	public static boolean isValid(int appId, String appHash) {
++		return isValidAppId(appId) && isValidAppHash(appHash);
++	}
++
++	public static boolean save(int appId, String appHash) {
++		if (!isValid(appId, appHash)) {
++			return false;
++		}
++		return getPreferences().edit()
++			.putInt(KEY_APP_ID, appId)
++			.putString(KEY_APP_HASH, appHash.toLowerCase())
++			.commit();
++	}
++
++	// The native connection layer reads api_id once at start, so the new values apply after a restart.
++	public static void restartApp(Activity activity) {
++		if (activity != null) {
++			Intent intent = activity.getPackageManager().getLaunchIntentForPackage(activity.getPackageName());
++			activity.finishAffinity();
++			if (intent != null) {
++				activity.startActivity(intent);
++			}
++		}
++		System.exit(0);
++	}
++
++	private static SharedPreferences getPreferences() {
++		return ApplicationLoader.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
++	}
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java b/TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java
+index fae1442..4e2378e 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java
+@@ -4784,7 +4784,9 @@ public class LocaleController {
+         final Context context = ApplicationLoader.applicationContext;
+         String value;
+ 
+-        if (BuildVars.USE_CLOUD_STRINGS) {
++        // DarGram: the app name always comes from local resources, cloud language packs say "Telegram"
++        final boolean isAppName = stringRes == R.string.AppName || stringRes == R.string.AppNameBeta || "AppName".equals(key) || "AppNameBeta".equals(key);
++        if (BuildVars.USE_CLOUD_STRINGS && !isAppName) {
+             value = localizationExternal.getByResNameOrResId(context, key, stringRes);
+             if (value != null) {
+                 return value;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/DarGramApiActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/DarGramApiActivity.java
+new file mode 100644
+index 0000000..455625a
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/ui/DarGramApiActivity.java
+@@ -0,0 +1,264 @@
++package org.telegram.ui;
++
++import static org.telegram.messenger.AndroidUtilities.dp;
++import static org.telegram.messenger.LocaleController.getString;
++
++import android.content.Context;
++import android.text.InputFilter;
++import android.text.InputType;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.View;
++import android.view.inputmethod.EditorInfo;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.Space;
++import android.widget.TextView;
++
++import androidx.core.graphics.ColorUtils;
++
++import org.telegram.messenger.AndroidUtilities;
++import org.telegram.messenger.DarGramApi;
++import org.telegram.messenger.R;
++import org.telegram.messenger.browser.Browser;
++import org.telegram.ui.ActionBar.BaseFragment;
++import org.telegram.ui.ActionBar.Theme;
++import org.telegram.ui.ActionBar.ThemeDescription;
++import org.telegram.ui.Components.EditTextBoldCursor;
++import org.telegram.ui.Components.FragmentFloatingButton;
++import org.telegram.ui.Components.LayoutHelper;
++import org.telegram.ui.Components.LinkSpanDrawable;
++import org.telegram.ui.Components.OutlineTextContainerView;
++import org.telegram.ui.Components.SimpleThemeDescription;
++import org.telegram.ui.Components.SizeNotifierFrameLayout;
++import org.telegram.ui.Components.TransformableLoginButtonView;
++import org.telegram.ui.Components.VerticalPositionAutoAnimator;
++
++import java.util.ArrayList;
++
++public class DarGramApiActivity extends BaseFragment {
++
++	private static final String API_URL = "https://my.telegram.org/apps";
++
++	private Space statusBarSpacer;
++	private TextView titleView;
++	private LinkSpanDrawable.LinksTextView subtitleView;
++	private OutlineTextContainerView appIdOutlineView;
++	private OutlineTextContainerView appHashOutlineView;
++	private EditTextBoldCursor appIdField;
++	private EditTextBoldCursor appHashField;
++	private FragmentFloatingButton floatingButton;
++	private TransformableLoginButtonView floatingButtonIcon;
++	private boolean saving;
++
++	@Override
++	public View createView(Context context) {
++		actionBar.setAddToContainer(false);
++
++		SizeNotifierFrameLayout sizeNotifierFrameLayout = new SizeNotifierFrameLayout(context) {
++			@Override
++			protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++				int statusBarHeight = AndroidUtilities.isTablet() ? 0 : AndroidUtilities.statusBarHeight;
++				if (statusBarSpacer.getMinimumHeight() != statusBarHeight) {
++					statusBarSpacer.setMinimumHeight(statusBarHeight);
++				}
++				super.onMeasure(widthMeasureSpec, heightMeasureSpec);
++			}
++		};
++		fragmentView = sizeNotifierFrameLayout;
++
++		ScrollView scrollView = new ScrollView(context);
++		scrollView.setFillViewport(true);
++		sizeNotifierFrameLayout.addView(scrollView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
++
++		LinearLayout scrollLayout = new LinearLayout(context);
++		scrollLayout.setOrientation(LinearLayout.VERTICAL);
++		scrollView.addView(scrollLayout, LayoutHelper.createScroll(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
++
++		statusBarSpacer = new Space(context);
++		statusBarSpacer.setMinimumHeight(AndroidUtilities.isTablet() ? 0 : AndroidUtilities.statusBarHeight);
++		scrollLayout.addView(statusBarSpacer);
++
++		LinearLayout contentLayout = new LinearLayout(context);
++		contentLayout.setOrientation(LinearLayout.VERTICAL);
++		contentLayout.setGravity(Gravity.CENTER);
++		int sideMargin = AndroidUtilities.isTablet() ? 26 : 18;
++		scrollLayout.addView(contentLayout, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f, sideMargin, 30, sideMargin, 0));
++
++		titleView = new TextView(context);
++		titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18);
++		titleView.setTypeface(AndroidUtilities.bold());
++		titleView.setText(getString(R.string.DarGramApiTitle));
++		titleView.setGravity(Gravity.CENTER);
++		titleView.setLineSpacing(dp(2), 1.0f);
++		contentLayout.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 32, 0, 32, 0));
++
++		subtitleView = new LinkSpanDrawable.LinksTextView(context);
++		subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
++		subtitleView.setGravity(Gravity.CENTER);
++		subtitleView.setLineSpacing(dp(2), 1.0f);
++		subtitleView.setText(AndroidUtilities.replaceSingleTag(getString(R.string.DarGramApiText), Theme.key_chat_messageLinkIn, AndroidUtilities.REPLACING_TAG_TYPE_LINK, () -> Browser.openUrl(getParentActivity(), API_URL)));
++		contentLayout.addView(subtitleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 32, 8, 32, 0));
++
++		appIdOutlineView = new OutlineTextContainerView(context);
++		appIdOutlineView.setText(getString(R.string.DarGramApiId));
++		appIdField = createField(context, appIdOutlineView);
++		appIdField.setInputType(InputType.TYPE_CLASS_NUMBER);
++		appIdField.setFilters(new InputFilter[] { new InputFilter.LengthFilter(10) });
++		appIdField.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
++		appIdField.setOnEditorActionListener((textView, actionId, keyEvent) -> {
++			if (actionId == EditorInfo.IME_ACTION_NEXT) {
++				appHashField.requestFocus();
++				appHashField.setSelection(appHashField.length());
++				return true;
++			}
++			return false;
++		});
++		contentLayout.addView(appIdOutlineView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 58, 16, 24, 16, 0));
++
++		appHashOutlineView = new OutlineTextContainerView(context);
++		appHashOutlineView.setText(getString(R.string.DarGramApiHash));
++		appHashField = createField(context, appHashOutlineView);
++		appHashField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
++		appHashField.setFilters(new InputFilter[] { new InputFilter.LengthFilter(32) });
++		appHashField.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
++		appHashField.setOnEditorActionListener((textView, actionId, keyEvent) -> {
++			if (actionId == EditorInfo.IME_ACTION_DONE) {
++				onDonePressed();
++				return true;
++			}
++			return false;
++		});
++		contentLayout.addView(appHashOutlineView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 58, 16, 16, 16, 0));
++
++		floatingButton = new FragmentFloatingButton(context, getResourceProvider());
++		floatingButton.setButtonVisible(true, false);
++		VerticalPositionAutoAnimator.attach(floatingButton);
++		sizeNotifierFrameLayout.addView(floatingButton, FragmentFloatingButton.createDefaultLayoutParamsBig());
++		floatingButton.setContentDescription(getString(R.string.Done));
++		floatingButton.setOnClickListener(v -> onDonePressed());
++
++		floatingButtonIcon = new TransformableLoginButtonView(context);
++		floatingButtonIcon.setTransformType(TransformableLoginButtonView.TRANSFORM_OPEN_ARROW);
++		floatingButtonIcon.setProgress(1f);
++		floatingButtonIcon.setDrawBackground(false);
++		floatingButton.addView(floatingButtonIcon, LayoutHelper.createFrame(56, 56, Gravity.CENTER));
++		floatingButton.addAdditionalView(floatingButtonIcon);
++
++		updateColors();
++		return fragmentView;
++	}
++
++	private EditTextBoldCursor createField(Context context, OutlineTextContainerView outlineView) {
++		EditTextBoldCursor field = new EditTextBoldCursor(context);
++		field.setCursorSize(dp(20));
++		field.setCursorWidth(1.5f);
++		field.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17);
++		field.setMaxLines(1);
++		field.setSingleLine(true);
++		field.setBackground(null);
++		field.setPadding(dp(16), dp(16), dp(16), dp(16));
++		field.setOnFocusChangeListener((v, hasFocus) -> outlineView.animateSelection(hasFocus ? 1f : 0f));
++		field.addTextChangedListener(new android.text.TextWatcher() {
++			@Override
++			public void beforeTextChanged(CharSequence s, int start, int count, int after) {
++			}
++
++			@Override
++			public void onTextChanged(CharSequence s, int start, int before, int count) {
++			}
++
++			@Override
++			public void afterTextChanged(android.text.Editable s) {
++				outlineView.animateError(0f);
++			}
++		});
++		outlineView.attachEditText(field);
++		outlineView.addView(field, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
++		return field;
++	}
++
++	private void onDonePressed() {
++		if (saving) {
++			return;
++		}
++		int appId = 0;
++		try {
++			appId = Integer.parseInt(appIdField.getText().toString().trim());
++		} catch (NumberFormatException ignore) {
++		}
++		String appHash = appHashField.getText().toString().trim();
++		if (!DarGramApi.isValidAppId(appId)) {
++			showFieldError(appIdOutlineView, appIdField);
++			return;
++		}
++		if (!DarGramApi.isValidAppHash(appHash)) {
++			showFieldError(appHashOutlineView, appHashField);
++			return;
++		}
++		if (!DarGramApi.save(appId, appHash)) {
++			return;
++		}
++		saving = true;
++		floatingButton.setProgressVisible(true, true);
++		AndroidUtilities.hideKeyboard(fragmentView);
++		AndroidUtilities.runOnUIThread(() -> DarGramApi.restartApp(getParentActivity()), 300);
++	}
++
++	private void showFieldError(OutlineTextContainerView outlineView, EditTextBoldCursor field) {
++		outlineView.animateError(1f);
++		AndroidUtilities.shakeViewSpring(outlineView, 3.5f);
++		field.requestFocus();
++		field.setSelection(field.length());
++		AndroidUtilities.showKeyboard(field);
++	}
++
++	@Override
++	public void onResume() {
++		super.onResume();
++		AndroidUtilities.requestAdjustResize(getParentActivity(), classGuid);
++		AndroidUtilities.runOnUIThread(() -> {
++			if (appIdField != null && !saving) {
++				appIdField.requestFocus();
++				AndroidUtilities.showKeyboard(appIdField);
++			}
++		}, 200);
++	}
++
++	@Override
++	public boolean isLightStatusBar() {
++		return ColorUtils.calculateLuminance(Theme.getColor(Theme.key_windowBackgroundWhite, null, true)) > 0.7f;
++	}
++
++	private void updateColors() {
++		if (fragmentView == null) {
++			return;
++		}
++		fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
++		titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
++		subtitleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText6));
++		subtitleView.setLinkTextColor(Theme.getColor(Theme.key_chat_messageLinkIn));
++		appIdField.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
++		appHashField.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
++		appIdField.setCursorColor(Theme.getColor(Theme.key_windowBackgroundWhiteInputFieldActivated));
++		appHashField.setCursorColor(Theme.getColor(Theme.key_windowBackgroundWhiteInputFieldActivated));
++		appIdOutlineView.updateColor();
++		appHashOutlineView.updateColor();
++		floatingButton.updateColors();
++		floatingButtonIcon.setColor(Theme.getColor(Theme.key_chats_actionIcon));
++		floatingButtonIcon.setBackgroundColor(Theme.getColor(Theme.key_chats_actionBackground));
++	}
++
++	@Override
++	public ArrayList<ThemeDescription> getThemeDescriptions() {
++		return SimpleThemeDescription.createThemeDescriptions(this::updateColors,
++			Theme.key_windowBackgroundWhite,
++			Theme.key_windowBackgroundWhiteBlackText,
++			Theme.key_windowBackgroundWhiteGrayText6,
++			Theme.key_windowBackgroundWhiteInputFieldActivated,
++			Theme.key_chat_messageLinkIn,
++			Theme.key_chats_actionIcon,
++			Theme.key_chats_actionBackground
++		);
++	}
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+index 52638cf..0234de7 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+@@ -109,6 +109,7 @@ import org.telegram.messenger.BotGuardHelper;
+ import org.telegram.messenger.BotWebViewVibrationEffect;
+ import org.telegram.messenger.BuildConfig;
+ import org.telegram.messenger.BuildVars;
++import org.telegram.messenger.DarGramApi;
+ import org.telegram.messenger.ChannelBoostsController;
+ import org.telegram.messenger.ChatObject;
+ import org.telegram.messenger.ContactsController;
+@@ -1119,6 +1120,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+     }
+ 
+     private BaseFragment getClientNotActivatedFragment() {
++        if (!DarGramApi.isSet()) {
++            return new DarGramApiActivity();
++        }
+         if (LoginActivity.loadCurrentState(false, currentAccount).getInt("currentViewNum", 0) != 0) {
+             return new LoginActivity();
+         }
+diff --git a/TMessagesProj/src/main/res/values-ar/strings.xml b/TMessagesProj/src/main/res/values-ar/strings.xml
+index 8b87004..f9617af 100644
+--- a/TMessagesProj/src/main/res/values-ar/strings.xml
++++ b/TMessagesProj/src/main/res/values-ar/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">تيليجرام</string>
+-    <string name="AppNameBeta">(Beta) تيليجرام</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">العربية</string>
+     <string name="English">الإنجليزية</string>
+     <string name="LanguageNameInEnglish">Arabic</string>
+diff --git a/TMessagesProj/src/main/res/values-de/strings.xml b/TMessagesProj/src/main/res/values-de/strings.xml
+index 9054784..d1b8369 100644
+--- a/TMessagesProj/src/main/res/values-de/strings.xml
++++ b/TMessagesProj/src/main/res/values-de/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">Deutsch</string>
+     <string name="English">Englisch</string>
+     <string name="LanguageNameInEnglish">German</string>
+diff --git a/TMessagesProj/src/main/res/values-es/strings.xml b/TMessagesProj/src/main/res/values-es/strings.xml
+index 4779808..eb4f2c6 100644
+--- a/TMessagesProj/src/main/res/values-es/strings.xml
++++ b/TMessagesProj/src/main/res/values-es/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">Español</string>
+     <string name="English">Inglés</string>
+     <string name="LanguageNameInEnglish">Spanish</string>
+diff --git a/TMessagesProj/src/main/res/values-it/strings.xml b/TMessagesProj/src/main/res/values-it/strings.xml
+index 3e7688d..965c593 100644
+--- a/TMessagesProj/src/main/res/values-it/strings.xml
++++ b/TMessagesProj/src/main/res/values-it/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">Italiano</string>
+     <string name="English">Inglese</string>
+     <string name="LanguageNameInEnglish">Italian</string>
+diff --git a/TMessagesProj/src/main/res/values-ko/strings.xml b/TMessagesProj/src/main/res/values-ko/strings.xml
+index 6f75e2e..df3a9d5 100644
+--- a/TMessagesProj/src/main/res/values-ko/strings.xml
++++ b/TMessagesProj/src/main/res/values-ko/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">텔레그램</string>
+-    <string name="AppNameBeta">텔레그램</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">한국어</string>
+     <string name="English">영어</string>
+     <string name="LanguageNameInEnglish">한국어</string>
+diff --git a/TMessagesProj/src/main/res/values-nl/strings.xml b/TMessagesProj/src/main/res/values-nl/strings.xml
+index f3df87e..d1aaac9 100644
+--- a/TMessagesProj/src/main/res/values-nl/strings.xml
++++ b/TMessagesProj/src/main/res/values-nl/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram-bèta</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">Nederlands</string>
+     <string name="English">Engels</string>
+     <string name="LanguageNameInEnglish">Dutch</string>
+diff --git a/TMessagesProj/src/main/res/values-pt-rBR/strings.xml b/TMessagesProj/src/main/res/values-pt-rBR/strings.xml
+index 03d0ba3..2eae3e4 100644
+--- a/TMessagesProj/src/main/res/values-pt-rBR/strings.xml
++++ b/TMessagesProj/src/main/res/values-pt-rBR/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">Português (Brasil)</string>
+     <string name="English">Inglês</string>
+     <string name="LanguageNameInEnglish">Portuguese (Brazil)</string>
+diff --git a/TMessagesProj/src/main/res/values-ru/strings.xml b/TMessagesProj/src/main/res/values-ru/strings.xml
+index 24c5629..9e56655 100644
+--- a/TMessagesProj/src/main/res/values-ru/strings.xml
++++ b/TMessagesProj/src/main/res/values-ru/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">Русский</string>
+     <string name="English">Английский</string>
+     <string name="LanguageNameInEnglish">Russian</string>
+@@ -263,4 +263,8 @@
+     <string name="RemindTodayAt">\'Отправить сегодня в\' HH:mm</string>
+     <string name="RemindDayAt">\'Отправить\' d MMM \'в\' HH:mm</string>
+     <string name="RemindDayYearAt">\'Напомнить\' d MMM yyyy \'в\' HH:mm</string>
++    <string name="DarGramApiTitle">Данные API</string>
++    <string name="DarGramApiText">Введите api_id и api_hash вашего приложения. Их можно получить на **my.telegram.org**.</string>
++    <string name="DarGramApiId">App ID</string>
++    <string name="DarGramApiHash">App hash</string>
+ </resources>
+\ No newline at end of file
+diff --git a/TMessagesProj/src/main/res/values-uk/strings.xml b/TMessagesProj/src/main/res/values-uk/strings.xml
+index d468344..bb5a1a9 100644
+--- a/TMessagesProj/src/main/res/values-uk/strings.xml
++++ b/TMessagesProj/src/main/res/values-uk/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">Українська</string>
+     <string name="English">Англійська</string>
+     <string name="LanguageNameInEnglish">Ukrainian</string>
+diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
+index da8c1b7..47cfd87 100644
+--- a/TMessagesProj/src/main/res/values/strings.xml
++++ b/TMessagesProj/src/main/res/values/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="AppName">Telegram</string>
+-    <string name="AppNameBeta">Telegram Beta</string>
++    <string name="AppName">DarGram</string>
++    <string name="AppNameBeta">DarGram Beta</string>
+     <string name="LanguageName">English</string>
+     <string name="English">English</string>
+     <string name="LanguageNameInEnglish">English</string>
+@@ -12175,4 +12175,8 @@
+     <string name="AdsInfoCompactLaunchTitle">Easy to Launch</string>
+     <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
+     <string name="AdsInfoCompactButton">Launch your Ad</string>
++    <string name="DarGramApiTitle">Your API credentials</string>
++    <string name="DarGramApiText">Enter the api_id and api_hash of your app. You can get them at **my.telegram.org**.</string>
++    <string name="DarGramApiId">App ID</string>
++    <string name="DarGramApiHash">App hash</string>
+ </resources>

@@ -1,0 +1,27 @@
+# DarGram
+
+Патчи к официальному Telegram: при первом запуске приложение просит ввести
+свои api_id и api_hash (их выдают на https://my.telegram.org/apps) и дальше
+работает с ними.
+
+- `patches/android.patch` для [DrKLO/Telegram](https://github.com/DrKLO/Telegram), коммит `4a0740dc2a41` (13.4.6)
+- `patches/desktop.patch` для [telegramdesktop/tdesktop](https://github.com/telegramdesktop/tdesktop), тег `v7.5.3`
+
+CI (`.github/workflows`) клонирует апстрим на этом коммите, применяет патч и собирает:
+
+- Android: все варианты модулей `TMessagesProj_App` (APK и AAB), `TMessagesProj_AppStandalone`, `TMessagesProj_AppHuawei`, `TMessagesProj_AppHockeyApp`
+- Desktop: Linux x64, Windows x64, x86 и arm64, macOS (Release, без автообновления)
+
+## Подпись Android
+
+Без секретов APK подписываются открытым ключом апстрима
+(`TMessagesProj/config/release.keystore`). Чтобы подписать своим ключом,
+добавь в Settings > Secrets and variables > Actions:
+
+- `ANDROID_KEYSTORE_BASE64`: keystore в base64 (`base64 -w0 my.keystore`)
+- `ANDROID_KEYSTORE_PASSWORD`: пароль keystore
+- `ANDROID_KEY_ALIAS`: алиас ключа
+- `ANDROID_KEY_PASSWORD`: пароль ключа
+
+Сборки macOS не подписаны: в первый раз приложение открывается через
+правый клик > «Открыть».

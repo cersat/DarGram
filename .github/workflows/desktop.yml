@@ -1,0 +1,301 @@
+name: Desktop
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'patches/desktop.patch'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+
+env:
+  UPSTREAM_REPO: https://github.com/telegramdesktop/tdesktop.git
+  # Telegram Desktop v7.5.3
+  UPSTREAM_COMMIT: 2ace1e894515be4cf8c9e9c69347346404effe42
+
+jobs:
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    env:
+      IMAGE_TAG: tdesktop:centos_env
+
+    steps:
+      - name: Free up disk space.
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+
+      - name: Checkout DarGram.
+        uses: actions/checkout@v4
+        with:
+          path: dargram
+
+      - name: Clone Telegram Desktop and apply the patch.
+        run: |
+          git init tdesktop
+          cd tdesktop
+          git remote add origin "$UPSTREAM_REPO"
+          git fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git checkout --detach FETCH_HEAD
+          git submodule update --init --recursive --jobs 8
+          git apply --whitespace=nowarn ../dargram/patches/desktop.patch
+
+      - name: Generate Dockerfile.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-jinja2
+          cd tdesktop/Telegram/build/docker/centos_env
+          DEBUG= LTO= /usr/bin/python3 gen_dockerfile.py > Dockerfile
+          rm -rf __pycache__
+
+      - name: Set up Docker Buildx.
+        uses: docker/setup-buildx-action@v3
+
+      - name: Libraries cache.
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/.buildx-cache
+          key: ${{ runner.os }}-libs-${{ hashFiles('tdesktop/Telegram/build/docker/centos_env/**') }}
+          restore-keys: ${{ runner.os }}-libs-
+
+      - name: Libraries.
+        uses: docker/build-push-action@v6
+        with:
+          context: tdesktop/Telegram/build/docker/centos_env
+          load: true
+          tags: ${{ env.IMAGE_TAG }}
+          cache-from: type=local,src=${{ runner.temp }}/.buildx-cache
+          cache-to: type=local,dest=${{ runner.temp }}/.buildx-cache-new,mode=max
+
+      - name: Move cache.
+        run: |
+          rm -rf ${{ runner.temp }}/.buildx-cache
+          mv ${{ runner.temp }}/.buildx-cache-new ${{ runner.temp }}/.buildx-cache
+
+      - name: Build.
+        run: |
+          docker run --rm \
+            -u $(id -u) \
+            -v $PWD/tdesktop:/usr/src/tdesktop \
+            -e CONFIG=Release \
+            $IMAGE_TAG \
+            /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
+            -D CMAKE_CONFIGURATION_TYPES=Release \
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
+          mkdir artifact
+          mv tdesktop/out/Release/Telegram artifact/DarGram
+
+      - name: Upload artifact.
+        uses: actions/upload-artifact@v4
+        with:
+          name: DarGram-Linux-x64
+          path: artifact/DarGram
+          if-no-files-found: error
+
+  windows:
+    name: Windows ${{ matrix.name }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            name: x64
+            configure_arch: x64
+          - arch: x64_x86
+            name: x86
+            configure_arch: x86
+          - arch: arm64
+            name: arm64
+            configure_arch: arm
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Keep line endings as they are.
+        run: git config --global core.autocrlf false
+
+      - name: Checkout DarGram.
+        uses: actions/checkout@v4
+        with:
+          path: dargram
+
+      - name: Prepare directories.
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries${{ matrix.arch == 'x64' && '\win64' || '' }}>>%GITHUB_ENV%
+
+      - name: Clone Telegram Desktop and apply the patch.
+        shell: bash
+        run: |
+          cd "$(cygpath -u "$TBUILD")"
+          git init tdesktop
+          cd tdesktop
+          git remote add origin "$UPSTREAM_REPO"
+          git fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git checkout --detach FETCH_HEAD
+          git submodule update --init --recursive --jobs 8
+          git apply --whitespace=nowarn "$GITHUB_WORKSPACE/dargram/patches/desktop.patch"
+
+      - name: First set up.
+        shell: bash
+        run: |
+          TDESKTOP="$(cygpath -u "$TBUILD")/tdesktop"
+          SDK="$(grep "SDK version" "$TDESKTOP/docs/building-win.md" | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+
+          sha256sum "$TDESKTOP/Telegram/build/prepare/prepare.py" | awk '{ print $1 }' >> CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
+
+          # prepare.py cherry-picks commits into some libraries.
+          git config --global user.email "you@example.com"
+          git config --global user.name "Sample"
+
+      - name: Install VS 2026 Build Tools.
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
+          Invoke-WebRequest -Uri https://aka.ms/vs/18/stable/vs_buildtools.exe -OutFile $exe
+          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList `
+            '--quiet','--wait','--norestart','--nocache', `
+            '--add','Microsoft.VisualStudio.Workload.VCTools', `
+            '--add','Microsoft.VisualStudio.Component.VC.Tools.ARM64', `
+            '--add','Microsoft.VisualStudio.Component.VC.ATL.ARM64'
+          Remove-Item $exe -Force -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }
+
+      - name: Native Tools Command Prompt.
+        uses: Eden-CI/msvc-dev-cmd@master
+        with:
+          arch: ${{ matrix.arch }}
+          sdk: ${{ env.SDK }}
+          toolset: ${{ matrix.arch != 'arm64' && '14.44' || '' }}
+
+      - name: NuGet sources.
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: ThirdParty cache.
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.os }}-${{ runner.arch }}-third-party-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-third-party-
+
+      - name: Libraries cache.
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ runner.os }}-${{ matrix.arch }}-libs-release-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.os }}-${{ matrix.arch }}-libs-release-
+
+      - name: Libraries.
+        run: |
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Build.
+        run: |
+          cd %TBUILD%\tdesktop\Telegram
+
+          call configure.bat ^
+          ${{ matrix.configure_arch }} ^
+          -D CMAKE_CONFIGURATION_TYPES=Release ^
+          -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
+
+          cmake --build ..\out --config Release --parallel
+
+          mkdir %GITHUB_WORKSPACE%\artifact
+          move ..\out\Release\Telegram.exe %GITHUB_WORKSPACE%\artifact\DarGram.exe
+
+      - name: Upload artifact.
+        uses: actions/upload-artifact@v4
+        with:
+          name: DarGram-Windows-${{ matrix.name }}
+          path: artifact\DarGram.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout DarGram.
+        uses: actions/checkout@v4
+        with:
+          path: dargram
+
+      - name: Clone Telegram Desktop and apply the patch.
+        run: |
+          git init tdesktop
+          cd tdesktop
+          git remote add origin "$UPSTREAM_REPO"
+          git fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git checkout --detach FETCH_HEAD
+          git submodule update --init --recursive --jobs 8
+          git apply --whitespace=nowarn ../dargram/patches/desktop.patch
+
+      - name: First set up.
+        run: |
+          sudo chown -R `whoami`:admin /usr/local/share
+
+          brew update
+          brew upgrade || true
+          brew install automake libtool meson nasm ninja pkg-config
+
+          # Disable spotlight.
+          sudo mdutil -a -i off
+
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Libraries cache.
+        uses: actions/cache@v4
+        with:
+          path: |
+            Libraries
+            ThirdParty
+          key: ${{ runner.os }}-libs-release-${{ hashFiles('tdesktop/Telegram/build/prepare/prepare.py') }}
+          restore-keys: ${{ runner.os }}-libs-release-
+
+      - name: Libraries.
+        run: ./tdesktop/Telegram/build/prepare/mac.sh silent
+
+      - name: Build.
+        run: |
+          cd tdesktop/Telegram
+
+          ./configure.sh \
+          -D CMAKE_CONFIGURATION_TYPES=Release \
+          -D CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+          -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
+
+          cmake --build ../out --config Release --parallel
+
+      - name: Pack.
+        run: |
+          cd tdesktop/out/Release
+          mv Telegram.app DarGram.app
+          ditto -c -k --sequesterRsrc --keepParent DarGram.app "$GITHUB_WORKSPACE/DarGram-macOS.zip"
+
+      - name: Upload artifact.
+        uses: actions/upload-artifact@v4
+        with:
+          name: DarGram-macOS
+          path: DarGram-macOS.zip
+          if-no-files-found: error

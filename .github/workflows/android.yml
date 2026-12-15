@@ -1,0 +1,116 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'patches/android.patch'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+env:
+  UPSTREAM_REPO: https://github.com/DrKLO/Telegram.git
+  # Telegram for Android 13.4.6 (7421)
+  UPSTREAM_COMMIT: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+
+jobs:
+  build:
+    name: ${{ matrix.module }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: TMessagesProj_App
+            tasks: ':TMessagesProj_App:assemble :TMessagesProj_App:bundleBundleAfatRelease'
+          - module: TMessagesProj_AppStandalone
+            tasks: ':TMessagesProj_AppStandalone:assemble'
+          - module: TMessagesProj_AppHuawei
+            tasks: ':TMessagesProj_AppHuawei:assemble'
+          - module: TMessagesProj_AppHockeyApp
+            tasks: ':TMessagesProj_AppHockeyApp:assemble'
+
+    steps:
+      - name: Free up disk space.
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          android: false
+          tool-cache: false
+
+      - name: Checkout DarGram.
+        uses: actions/checkout@v4
+        with:
+          path: dargram
+
+      - name: Clone Telegram for Android and apply the patch.
+        run: |
+          git init telegram
+          cd telegram
+          git remote add origin "$UPSTREAM_REPO"
+          git fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git checkout --detach FETCH_HEAD
+          git apply --whitespace=nowarn ../dargram/patches/android.patch
+
+      - name: Set up JDK 17.
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: telegram/**/*.gradle*
+
+      - name: Install Android SDK packages.
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Signing key.
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Signing with the key from repository secrets."
+            echo "$KEYSTORE_BASE64" | base64 -d > telegram/TMessagesProj/config/release.keystore
+            # The user-level gradle.properties overrides the project's one.
+            mkdir -p ~/.gradle
+            {
+              echo "RELEASE_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "RELEASE_KEY_ALIAS=$KEY_ALIAS"
+              echo "RELEASE_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> ~/.gradle/gradle.properties
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret, signing with the upstream public key."
+          fi
+
+      - name: Build.
+        working-directory: telegram
+        run: |
+          # Crashlytics must not upload mapping files to the upstream Firebase project.
+          cat > "$RUNNER_TEMP/no-crashlytics-upload.gradle" <<'GRADLE'
+          gradle.taskGraph.whenReady { graph ->
+              graph.allTasks.findAll { it.name.startsWith('uploadCrashlytics') }.each { it.enabled = false }
+          }
+          GRADLE
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace \
+            --init-script "$RUNNER_TEMP/no-crashlytics-upload.gradle" \
+            ${{ matrix.tasks }}
+
+      - name: Upload artifact.
+        uses: actions/upload-artifact@v4
+        with:
+          name: DarGram-${{ matrix.module }}
+          path: |
+            telegram/${{ matrix.module }}/build/outputs/apk/**/*.apk
+            telegram/${{ matrix.module }}/build/outputs/bundle/**/*.aab
+          if-no-files-found: error
