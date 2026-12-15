@@ -16,6 +16,7 @@ env:
   UPSTREAM_REPO: https://github.com/DrKLO/Telegram.git
   # Telegram for Android 13.4.6 (7421)
   UPSTREAM_COMMIT: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+  UPSTREAM_VERSION: '13.4.6'
 
 jobs:
   build:
@@ -116,3 +117,55 @@ jobs:
             telegram/${{ matrix.module }}/build/outputs/apk/**/*.apk
             telegram/${{ matrix.module }}/build/outputs/bundle/**/*.aab
           if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: build
+    # Publish whatever modules were built, even if some of them failed.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download artifacts.
+        uses: actions/download-artifact@v4
+        with:
+          pattern: DarGram-*
+          path: artifacts
+
+      - name: Collect APK and AAB files.
+        run: |
+          mkdir -p release
+          if [ -d artifacts ]; then
+            for dir in artifacts/DarGram-*; do
+              module="${dir#artifacts/DarGram-}"
+              find "$dir" -type f \( -name '*.apk' -o -name '*.aab' \) -print0 |
+                while IFS= read -r -d '' file; do
+                  cp "$file" "release/DarGram-$module-$(basename "$file")"
+                done
+            done
+          fi
+          ls -la release
+
+      - name: Publish the release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=(release/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "Nothing was built, no release."
+            exit 1
+          fi
+          tag="v$UPSTREAM_VERSION-$GITHUB_RUN_NUMBER"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # A re-run of the same run: replace the files.
+            gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "DarGram $UPSTREAM_VERSION ($GITHUB_RUN_NUMBER)" \
+              --notes "DarGram for Android, based on Telegram $UPSTREAM_VERSION. Build $GITHUB_RUN_NUMBER, commit $GITHUB_SHA."
+          fi
