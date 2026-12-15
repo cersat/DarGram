@@ -66,13 +66,24 @@ jobs:
 
       - name: Install Android SDK packages.
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "platform-tools" \
-            "ndk;27.2.12479018" \
-            "cmake;3.22.1"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null
+          # NDK 28.2 is needed by media3 (lib-effect-ndk). Without it here Gradle downloads it
+          # itself, once and without a retry, and a broken download fails the whole job.
+          for attempt in 1 2 3; do
+            if "$sdkmanager" \
+              "platforms;android-36" \
+              "build-tools;36.0.0" \
+              "platform-tools" \
+              "ndk;27.2.12479018" \
+              "ndk;28.2.13676358" \
+              "cmake;3.22.1"; then
+              exit 0
+            fi
+            echo "sdkmanager failed (attempt $attempt), retrying."
+            sleep 20
+          done
+          exit 1
 
       - name: Signing key.
         env:
@@ -159,13 +170,29 @@ jobs:
             exit 1
           fi
           tag="v$UPSTREAM_VERSION-$GITHUB_RUN_NUMBER"
+          # GITHUB_TOKEN may not create a tag on a commit that changes a workflow file
+          # unless a branch points at it (HTTP 403). So when the branch has moved on, tag its
+          # head instead: a newer push that changes the Android build would have cancelled
+          # this run, so the head builds the same app.
+          target="$GITHUB_SHA"
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            changed=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$head" --jq '.files[].filename' |
+              grep -E '^(patches/android\.patch|\.github/workflows/android\.yml)$' || true)
+            if [ -n "$changed" ]; then
+              echo "$GITHUB_REF_NAME has newer Android changes, its own run publishes the release."
+              exit 1
+            fi
+            echo "$GITHUB_REF_NAME moved on to $head without Android changes, tagging it."
+            target="$head"
+          fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # A re-run of the same run: replace the files.
             gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$tag" "${files[@]}" \
               --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
+              --target "$target" \
               --title "DarGram $UPSTREAM_VERSION ($GITHUB_RUN_NUMBER)" \
               --notes "DarGram for Android, based on Telegram $UPSTREAM_VERSION. Build $GITHUB_RUN_NUMBER, commit $GITHUB_SHA."
           fi
