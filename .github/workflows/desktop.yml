@@ -25,9 +25,12 @@ jobs:
 
     steps:
       - name: Free up disk space.
-        uses: jlumbroso/free-disk-space@v1.3.1
-        with:
-          tool-cache: true
+        # Only plain rm of big folders: no apt, no Docker images. About 10 GB in seconds; the runner already has about 90 GB free.
+        # /usr/local/lib/android is left alone: it takes more than a minute to delete.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Checkout DarGram.
         uses: actions/checkout@v4
@@ -49,7 +52,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3-jinja2
           cd tdesktop/Telegram/build/docker/centos_env
-          DEBUG= LTO= /usr/bin/python3 gen_dockerfile.py > Dockerfile
+          # The script reads Dockerfile as its template, so it must not be truncated before it runs.
+          DOCKERFILE=$(DEBUG= LTO= /usr/bin/python3 gen_dockerfile.py)
+          echo "$DOCKERFILE" > Dockerfile
           rm -rf __pycache__
 
       - name: Set up Docker Buildx.

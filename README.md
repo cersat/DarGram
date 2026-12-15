@@ -9,7 +9,7 @@
 
 CI (`.github/workflows`) клонирует апстрим на этом коммите, применяет патч и собирает:
 
-- Android: все варианты модулей `TMessagesProj_App` (APK и AAB), `TMessagesProj_AppStandalone`, `TMessagesProj_AppHuawei`, `TMessagesProj_AppHockeyApp`
+- Android: релизные варианты `TMessagesProj_App` (APK и AAB), `TMessagesProj_AppStandalone`, `TMessagesProj_AppHuawei` и бета `TMessagesProj_AppHockeyApp` (HA_public)
 - Desktop: Linux x64, Windows x64, x86 и arm64, macOS (Release, без автообновления)
 
 ## Подпись Android
