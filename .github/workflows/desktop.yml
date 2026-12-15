@@ -216,6 +216,8 @@ jobs:
       - name: Libraries.
         run: |
           set CARGO_INCREMENTAL=0
+          rem dump_syms is only a symbol tool, Telegram does not use it, and it needs ATL that the runner lacks.
+          set SKIP_DUMPSYMS=1
           %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Build.
