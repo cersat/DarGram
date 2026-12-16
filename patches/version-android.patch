@@ -1,0 +1,73 @@
+diff --git a/TMessagesProj/build.gradle b/TMessagesProj/build.gradle
+index 1bbc8b8..341e9f4 100644
+--- a/TMessagesProj/build.gradle
++++ b/TMessagesProj/build.gradle
+@@ -158,6 +158,9 @@ android {
+     defaultConfig {
+         minSdk 23
+ 
++        // DarGram: the Telegram version this build is based on (CI writes it to gradle.properties).
++        buildConfigField "String", "TELEGRAM_VERSION_STRING", "\"" + (project.findProperty("TELEGRAM_VERSION_NAME") ?: APP_VERSION_NAME) + "\""
++
+         vectorDrawables.generatedDensities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi']
+ 
+         multiDexEnabled true
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java b/TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java
+index 918eeb7..a6d565f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java
+@@ -6749,7 +6749,7 @@ public class AndroidUtilities {
+                     }
+                     break;
+             }
+-            return formatString("TelegramVersion", R.string.TelegramVersion, String.format(Locale.US, "v%s (%d) %s", pInfo.versionName, code, abi));
++            return String.format(Locale.US, "DarGram v%s (Telegram %s, %d) %s", pInfo.versionName, BuildVars.TELEGRAM_VERSION_STRING, code, abi);
+         } catch (Exception e) {
+             FileLog.e(e);
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+index 80884ce..8e7d236 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+@@ -25,6 +25,8 @@ public class BuildVars {
+     public static boolean CHECK_UPDATES = true;
+     public static boolean NO_SCOPED_STORAGE = Build.VERSION.SDK_INT <= 29;
+     public static String BUILD_VERSION_STRING = BuildConfig.BUILD_VERSION_STRING;
++    // DarGram: BUILD_VERSION_STRING is DarGram's own version, this one is Telegram's.
++    public static String TELEGRAM_VERSION_STRING = BuildConfig.TELEGRAM_VERSION_STRING;
+ 
+     // DarGram: api_id and api_hash are entered by the user on first launch, see DarGramApi
+     public static int APP_ID = 0;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+index 0234de7..3861572 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+@@ -6139,6 +6139,15 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+ 
+     private boolean firstAppUpdateCheck = true;
+     public void checkAppUpdate(boolean force, Browser.Progress progress) {
++        // DarGram: Telegram's update check (Standalone, Beta, HockeyApp) offers the official
++        // Telegram app, and with DarGram's own version every check would look like an update,
++        // up to the screen that blocks the app. DarGram updates come from its own releases.
++        if (progress != null) {
++            progress.end();
++        }
++    }
++
++    private void checkTelegramAppUpdate(boolean force, Browser.Progress progress) {
+         if (!ApplicationLoader.isStandaloneBuild() && !ApplicationLoader.isBetaBuild()) {
+             return;
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+index 3fc9173..29a1e32 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+@@ -1039,7 +1039,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+                     }
+                     break;
+             }
+-            return formatString(R.string.TelegramVersion, String.format(Locale.US, "v%s (%d)\n%s", pInfo.versionName, code, abi));
++            return String.format(Locale.US, "DarGram v%s (Telegram %s)\n%s", pInfo.versionName, BuildVars.TELEGRAM_VERSION_STRING, abi);
+         } catch (Exception e) {
+             FileLog.e(e);
+         }

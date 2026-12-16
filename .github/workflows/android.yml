@@ -4,8 +4,11 @@ on:
   push:
     branches: [main]
     paths:
+      - 'VERSION'
       - 'patches/android.patch'
+      - 'patches/version-android.patch'
       - '.github/workflows/android.yml'
+      - '.github/scripts/dargram-version.sh'
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +17,7 @@ concurrency:
 
 env:
   UPSTREAM_REPO: https://github.com/DrKLO/Telegram.git
-  # Telegram for Android 13.4.6 (7421)
+  # Telegram for Android 13.4.6 (7421). DarGram's own version is in the VERSION file.
   UPSTREAM_COMMIT: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
   UPSTREAM_VERSION: '13.4.6'
   # Everything outside the sources that decides what the native code compiles to.
@@ -76,6 +79,32 @@ jobs:
           # media3 (settings.gradle) and all the native libraries are submodules.
           git submodule update --init --recursive --depth 1 --jobs 8
           git apply --whitespace=nowarn ../dargram/patches/android.patch
+
+      - name: DarGram version.
+        run: bash dargram/.github/scripts/dargram-version.sh dargram
+
+      - name: Apply the DarGram version.
+        working-directory: telegram
+        run: |
+          # The app shows "DarGram v<version> (Telegram <upstream version>)" and does not ask
+          # Telegram's servers for Telegram updates.
+          git apply --whitespace=nowarn ../dargram/patches/version-android.patch
+          telegram_version=$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r')
+          if [ "$telegram_version" != "$UPSTREAM_VERSION" ]; then
+            echo "::error::gradle.properties has APP_VERSION_NAME=$telegram_version, UPSTREAM_VERSION is $UPSTREAM_VERSION."
+            exit 1
+          fi
+          # versionCode: major*1000000 + minor*1000 + patch, then the build adds a flavor digit
+          # (1.0.0 -> 10000009). Every DarGram version is above the old 13.4.6 builds (74219),
+          # so they update in place, and a bigger version always has a bigger versionCode.
+          sed -i \
+            -e "s/^APP_VERSION_CODE=.*/APP_VERSION_CODE=$DARGRAM_VERSION_CODE/" \
+            -e "s/^APP_VERSION_NAME=.*/APP_VERSION_NAME=$DARGRAM_VERSION/" \
+            gradle.properties
+          echo "TELEGRAM_VERSION_NAME=$telegram_version" >> gradle.properties
+          grep -qx "APP_VERSION_CODE=$DARGRAM_VERSION_CODE" gradle.properties
+          grep -qx "APP_VERSION_NAME=$DARGRAM_VERSION" gradle.properties
+          grep -E '^(APP_VERSION_|TELEGRAM_VERSION_)' gradle.properties
 
       - name: Native cache key.
         id: native
@@ -256,7 +285,7 @@ jobs:
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
         with:
-          name: DarGram-${{ matrix.module }}
+          name: DarGram-${{ env.DARGRAM_VERSION }}-${{ matrix.module }}
           path: |
             telegram/${{ matrix.module }}/build/outputs/apk/**/*.apk
             telegram/${{ matrix.module }}/build/outputs/bundle/**/*.aab
@@ -272,21 +301,32 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout the version.
+        uses: actions/checkout@v4
+        with:
+          path: dargram
+          sparse-checkout: |
+            VERSION
+            .github/scripts
+
+      - name: DarGram version.
+        run: bash dargram/.github/scripts/dargram-version.sh dargram
+
       - name: Download artifacts.
         uses: actions/download-artifact@v4
         with:
-          pattern: DarGram-*
+          pattern: DarGram-${{ env.DARGRAM_VERSION }}-*
           path: artifacts
 
       - name: Collect APK and AAB files.
         run: |
           mkdir -p release
           if [ -d artifacts ]; then
-            for dir in artifacts/DarGram-*; do
-              module="${dir#artifacts/DarGram-}"
+            for dir in artifacts/DarGram-"$DARGRAM_VERSION"-*; do
+              module="${dir#artifacts/DarGram-"$DARGRAM_VERSION"-}"
               find "$dir" -type f \( -name '*.apk' -o -name '*.aab' \) -print0 |
                 while IFS= read -r -d '' file; do
-                  cp "$file" "release/DarGram-$module-$(basename "$file")"
+                  cp "$file" "release/DarGram-$DARGRAM_VERSION-$module-$(basename "$file")"
                 done
             done
           fi
@@ -302,7 +342,7 @@ jobs:
             echo "Nothing was built, no release."
             exit 1
           fi
-          tag="v$UPSTREAM_VERSION-$GITHUB_RUN_NUMBER"
+          tag="v$DARGRAM_VERSION"
           # GITHUB_TOKEN may not create a tag on a commit that changes a workflow file
           # unless a branch points at it (HTTP 403). So when the branch has moved on, tag its
           # head instead: a newer push that changes the Android build would have cancelled
@@ -311,7 +351,7 @@ jobs:
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
           if [ "$head" != "$GITHUB_SHA" ]; then
             changed=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$head" --jq '.files[].filename' |
-              grep -E '^(patches/android\.patch|\.github/workflows/android\.yml)$' || true)
+              grep -E '^(VERSION|patches/(version-)?android\.patch|\.github/workflows/android\.yml|\.github/scripts/dargram-version\.sh)$' || true)
             if [ -n "$changed" ]; then
               echo "$GITHUB_REF_NAME has newer Android changes, its own run publishes the release."
               exit 1
@@ -320,12 +360,14 @@ jobs:
             target="$head"
           fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            # A re-run of the same run: replace the files.
+            # The same version again (a re-run, or a change to the build only): replace the files.
+            # The tag stays on the commit it was made for. A change to the app raises VERSION.
+            echo "::notice::Release $tag already exists, replacing its files. Raise VERSION for a new release."
             gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$tag" "${files[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$target" \
-              --title "DarGram $UPSTREAM_VERSION ($GITHUB_RUN_NUMBER)" \
-              --notes "DarGram for Android, based on Telegram $UPSTREAM_VERSION. Build $GITHUB_RUN_NUMBER, commit $GITHUB_SHA."
+              --title "DarGram $DARGRAM_VERSION" \
+              --notes "DarGram $DARGRAM_VERSION for Android, based on Telegram $UPSTREAM_VERSION. Build $GITHUB_RUN_NUMBER, commit $GITHUB_SHA."
           fi

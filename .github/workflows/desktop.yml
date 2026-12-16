@@ -4,18 +4,32 @@ on:
   push:
     branches: [main]
     paths:
+      - 'VERSION'
       - 'patches/desktop.patch'
+      - 'patches/version-desktop.patch'
       - '.github/workflows/desktop.yml'
+      - '.github/scripts/*.sh'
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  # To delete older compiler caches, so they do not push the library caches out of the 10 GB limit.
+  actions: write
+
 env:
   UPSTREAM_REPO: https://github.com/telegramdesktop/tdesktop.git
-  # Telegram Desktop v7.5.3
+  # Telegram Desktop v7.5.3. DarGram's own version is in the VERSION file.
   UPSTREAM_COMMIT: 2ace1e894515be4cf8c9e9c69347346404effe42
+  CCACHE_VERSION: 4.14.4
+  # ccache keeps the compiled objects of Telegram Desktop between runs. It checks every compile
+  # itself (compiler, flags, sources, headers), so a stale cache can only cause a miss.
+  # The cache key below only decides which saved cache is restored first.
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: 3G
 
 jobs:
 
@@ -26,6 +40,8 @@ jobs:
 
     env:
       IMAGE_TAG: tdesktop:centos_env
+      # On the runner; mounted into the build container as its /var/cache/ccache.
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
 
     steps:
       - name: Free up disk space.
@@ -41,6 +57,10 @@ jobs:
         with:
           path: dargram
 
+      - name: DarGram version.
+        shell: bash
+        run: bash dargram/.github/scripts/dargram-version.sh dargram
+
       - name: Clone Telegram Desktop and apply the patch.
         run: |
           git init tdesktop
@@ -50,6 +70,7 @@ jobs:
           git checkout --detach FETCH_HEAD
           git submodule update --init --recursive --jobs 8
           git apply --whitespace=nowarn ../dargram/patches/desktop.patch
+          bash ../dargram/.github/scripts/apply-version-desktop.sh ../dargram .
 
       - name: Generate Dockerfile.
         run: |
@@ -64,8 +85,11 @@ jobs:
       - name: Set up Docker Buildx.
         uses: docker/setup-buildx-action@v3
 
-      - name: Libraries cache.
-        uses: actions/cache@v4
+      # Restored and saved in two steps, so the libraries are kept as soon as they are built,
+      # even when the Telegram build after them fails.
+      - name: Restore the libraries cache.
+        id: libs
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/.buildx-cache
           key: ${{ runner.os }}-libs-${{ hashFiles('tdesktop/Telegram/build/docker/centos_env/**') }}
@@ -85,23 +109,108 @@ jobs:
           rm -rf ${{ runner.temp }}/.buildx-cache
           mv ${{ runner.temp }}/.buildx-cache-new ${{ runner.temp }}/.buildx-cache
 
-      - name: Build.
+      - name: Save the libraries cache.
+        if: steps.libs.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/.buildx-cache
+          key: ${{ steps.libs.outputs.cache-primary-key }}
+
+      - name: Install ccache.
+        # The build container has its own ccache. This one on the runner only reads and resets
+        # the statistics of the same cache folder, as the upstream Linux workflow does.
         run: |
+          curl -fsSL --retry 5 "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/ccache-$CCACHE_VERSION-linux-x86_64-glibc.tar.xz" |
+            sudo tar xJ -C /usr/local/bin --strip-components=1 "ccache-$CCACHE_VERSION-linux-x86_64-glibc/ccache"
+          ccache --version | head -1 || true
+
+      - name: Compiler cache key.
+        id: ccache-key
+        run: |
+          compiler=$(
+            {
+              echo "release -fpch-preprocess"
+              docker run --rm "$IMAGE_TAG" bash -c 'gcc --version | head -1; ccache --version | head -1'
+            } | sha256sum | cut -c1-12
+          )
+          sources=$(
+            {
+              echo "upstream $UPSTREAM_COMMIT"
+              sha256sum dargram/patches/desktop.patch dargram/patches/version-desktop.patch | cut -d' ' -f1
+            } | sha256sum | cut -c1-12
+          )
+          echo "prefix=ccache-desktop-linux-$compiler-" >> "$GITHUB_OUTPUT"
+          echo "sources=$sources" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the compiler cache.
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          # The exact key never exists: every run that compiles something saves a new entry.
+          # The newest entry for the same sources comes first, then the newest of any sources
+          # (after a patch change most of Telegram is still the same).
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-
+            ${{ steps.ccache-key.outputs.prefix }}
+
+      - name: Build.
+        id: build
+        run: |
+          # The folder must exist before docker mounts it, or it belongs to root.
+          mkdir -p "$CCACHE_DIR"
+          ccache --zero-stats
+
+          # The image turns ccache off (CCACHE_DISABLE) for builds outside its own steps: env -u turns it on.
+          # GCC caches with a precompiled header only with -fpch-preprocess and this sloppiness.
+          # KEEP_GOING=1 reports every file that fails to compile, not only the first one.
           docker run --rm \
             -u $(id -u) \
             -v $PWD/tdesktop:/usr/src/tdesktop \
+            -v "$CCACHE_DIR":/var/cache/ccache \
             -e CONFIG=Release \
+            -e KEEP_GOING=1 \
+            -e CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime \
+            -e CCACHE_COMPILERCHECK \
+            -e CCACHE_MAXSIZE \
             $IMAGE_TAG \
+            env -u CCACHE_DISABLE \
             /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
             -D CMAKE_CONFIGURATION_TYPES=Release \
+            -D CMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -fpch-preprocess" \
+            -D CMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -fpch-preprocess" \
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
           mkdir artifact
           mv tdesktop/out/Release/Telegram artifact/DarGram
 
+      - name: Native cache statistics.
+        id: ccache
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        run: bash dargram/.github/scripts/ccache-stats.sh
+
+      # Saved even when the build failed, so the compiled part is not lost.
+      # Not saved when everything came from the cache: the restored entry is already complete.
+      - name: Save the compiler cache.
+        if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+
+      - name: Delete older compiler caches.
+        if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+        run: bash dargram/.github/scripts/ccache-delete-older.sh ccache-desktop-linux-
+
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
         with:
-          name: DarGram-Linux-x64
+          name: DarGram-${{ env.DARGRAM_VERSION }}-Linux-x64
           path: artifact/DarGram
           if-no-files-found: error
 
@@ -116,19 +225,41 @@ jobs:
         include:
           - arch: x64
             name: x64
-            configure_arch: x64
+            ccache: x86_64
           - arch: x64_x86
             name: x86
-            configure_arch: x86
+            ccache: x86_64
           - arch: arm64
             name: arm64
-            configure_arch: arm
+            ccache: aarch64
+
+    env:
+      # On D:, the bigger free drive of the x64 runners; the libraries build on C: (TBuild).
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
+      # MSVC caches with a precompiled header (/Yc, /Yu) only with this sloppiness.
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
 
     defaults:
       run:
         shell: cmd
 
     steps:
+      - name: Free up disk space.
+        # As in the upstream Windows workflow: Qt and the other libraries are built in both
+        # Debug and Release and do not fit on C: of a standard runner otherwise.
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          # The _Instances registry is how vswhere finds Visual Studio.
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('C: {0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
       - name: Keep line endings as they are.
         run: git config --global core.autocrlf false
 
@@ -136,6 +267,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: dargram
+
+      - name: DarGram version.
+        shell: bash
+        run: bash dargram/.github/scripts/dargram-version.sh dargram
 
       - name: Prepare directories.
         run: |
@@ -155,6 +290,7 @@ jobs:
           git checkout --detach FETCH_HEAD
           git submodule update --init --recursive --jobs 8
           git apply --whitespace=nowarn "$GITHUB_WORKSPACE/dargram/patches/desktop.patch"
+          bash "$GITHUB_WORKSPACE/dargram/.github/scripts/apply-version-desktop.sh" "$(cygpath -u "$GITHUB_WORKSPACE")/dargram" .
 
       - name: First set up.
         shell: bash
@@ -199,15 +335,19 @@ jobs:
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
           nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
 
-      - name: ThirdParty cache.
-        uses: actions/cache@v4
+      # Restored and saved in two steps, so the libraries are kept as soon as they are built,
+      # even when the Telegram build after them fails.
+      - name: Restore the ThirdParty cache.
+        id: third-party
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
           key: ${{ runner.os }}-${{ runner.arch }}-third-party-${{ env.CACHE_KEY }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-third-party-
 
-      - name: Libraries cache.
-        uses: actions/cache@v4
+      - name: Restore the libraries cache.
+        id: libs
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.LibrariesPath }}
           key: ${{ runner.os }}-${{ matrix.arch }}-libs-release-${{ env.CACHE_KEY }}
@@ -220,24 +360,130 @@ jobs:
           set SKIP_DUMPSYMS=1
           %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
-      - name: Build.
+      - name: Remove library build leftovers.
+        # As in the upstream Windows workflow: keeps what the Telegram build and the next
+        # prepare run need, so the build has disk space and the cache stays small.
+        shell: bash
         run: |
+          df -h /c /d 2>/dev/null || true
+          bash "$TBUILD/tdesktop/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+          df -h /c /d 2>/dev/null || true
+
+      - name: Save the ThirdParty cache.
+        # x64 and x86 share it (same runner arch): one of them saves it, the other one's save fails harmlessly.
+        if: steps.third-party.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ steps.third-party.outputs.cache-primary-key }}
+
+      - name: Save the libraries cache.
+        if: steps.libs.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ steps.libs.outputs.cache-primary-key }}
+
+      - name: Install ccache.
+        # ccache, not sccache: sccache does not cache files built with a precompiled header
+        # (/Yc, /Yu), which is most of Telegram, and has no Windows arm64 build.
+        shell: pwsh
+        run: |
+          $name = "ccache-$env:CCACHE_VERSION-windows-${{ matrix.ccache }}"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v$env:CCACHE_VERSION/$name.zip" -OutFile $zip -MaximumRetryCount 5 -RetryIntervalSec 10
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP -Force
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          Add-Content $env:GITHUB_PATH $dir
+          # CMake wants forward slashes in the launcher path.
+          Add-Content $env:GITHUB_ENV ("CCACHE_EXE=" + ((Join-Path $dir 'ccache.exe') -replace '\\', '/'))
+          & (Join-Path $dir 'ccache.exe') --version | Select-Object -First 1
+
+      - name: Compiler cache key.
+        id: ccache-key
+        shell: bash
+        run: |
+          compiler=$(
+            {
+              echo "release ninja ${{ matrix.arch }} sdk $SDK tools $VCToolsVersion"
+              cl.exe 2>&1 | head -1 || true
+              ccache --version | head -1 || true
+            } | sha256sum | cut -c1-12
+          )
+          sources=$(
+            {
+              echo "upstream $UPSTREAM_COMMIT"
+              sha256sum dargram/patches/desktop.patch dargram/patches/version-desktop.patch | cut -d' ' -f1
+            } | sha256sum | cut -c1-12
+          )
+          echo "prefix=ccache-desktop-windows-${{ matrix.arch }}-$compiler-" >> "$GITHUB_OUTPUT"
+          echo "sources=$sources" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the compiler cache.
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-
+            ${{ steps.ccache-key.outputs.prefix }}
+
+      - name: Build.
+        id: build
+        run: |
+          ccache --zero-stats
+
           cd %TBUILD%\tdesktop\Telegram
 
+          rem Ninja instead of the default Visual Studio generator: only Ninja and Makefile generators
+          rem run the compiler through ccache (the upstream Windows workflow builds both ways).
+          rem With -G the architecture comes from the Native Tools Command Prompt, not from an argument.
+          rem No debug information: only DarGram.exe is uploaded, and the objects stay small in the cache.
           call configure.bat ^
-          ${{ matrix.configure_arch }} ^
+          -G "Ninja Multi-Config" ^
           -D CMAKE_CONFIGURATION_TYPES=Release ^
+          -D CMAKE_C_COMPILER_LAUNCHER=%CCACHE_EXE% ^
+          -D CMAKE_CXX_COMPILER_LAUNCHER=%CCACHE_EXE% ^
+          -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
+          if errorlevel 1 exit /b 1
 
-          cmake --build ..\out --config Release --parallel
+          rem -k 0: report every file that fails to compile, not only the first one.
+          cmake --build ..\out --config Release --parallel -- -k 0
+          if errorlevel 1 exit /b 1
 
           mkdir %GITHUB_WORKSPACE%\artifact
           move ..\out\Release\Telegram.exe %GITHUB_WORKSPACE%\artifact\DarGram.exe
 
+      - name: Native cache statistics.
+        id: ccache
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        shell: bash
+        run: bash dargram/.github/scripts/ccache-stats.sh
+
+      - name: Save the compiler cache.
+        if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+
+      - name: Delete older compiler caches.
+        if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+        run: bash dargram/.github/scripts/ccache-delete-older.sh ccache-desktop-windows-${{ matrix.arch }}-
+
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
         with:
-          name: DarGram-Windows-${{ matrix.name }}
+          name: DarGram-${{ env.DARGRAM_VERSION }}-Windows-${{ matrix.name }}
           path: artifact\DarGram.exe
           if-no-files-found: error
 
@@ -246,11 +492,21 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 360
 
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # Clang caches with a precompiled header only with -Xclang -fno-pch-timestamp (passed below)
+      # and this sloppiness; the rest is for Xcode's own options.
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,clang_index_store,ivfsoverlay,modules
+
     steps:
       - name: Checkout DarGram.
         uses: actions/checkout@v4
         with:
           path: dargram
+
+      - name: DarGram version.
+        shell: bash
+        run: bash dargram/.github/scripts/dargram-version.sh dargram
 
       - name: Clone Telegram Desktop and apply the patch.
         run: |
@@ -261,6 +517,7 @@ jobs:
           git checkout --detach FETCH_HEAD
           git submodule update --init --recursive --jobs 8
           git apply --whitespace=nowarn ../dargram/patches/desktop.patch
+          bash ../dargram/.github/scripts/apply-version-desktop.sh ../dargram .
 
       - name: First set up.
         run: |
@@ -275,8 +532,11 @@ jobs:
 
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
-      - name: Libraries cache.
-        uses: actions/cache@v4
+      # Restored and saved in two steps, so the libraries are kept as soon as they are built,
+      # even when the Telegram build after them fails.
+      - name: Restore the libraries cache.
+        id: libs
+        uses: actions/cache/restore@v4
         with:
           path: |
             Libraries
@@ -287,26 +547,121 @@ jobs:
       - name: Libraries.
         run: ./tdesktop/Telegram/build/prepare/mac.sh silent
 
-      - name: Build.
+      - name: Remove library build leftovers.
+        # As in the upstream macOS workflow: keeps what the Telegram build and the next prepare run need.
+        run: bash tdesktop/Telegram/build/libraries_prune.sh Libraries local -name '*.a' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -perm +111
+
+      - name: Save the libraries cache.
+        if: steps.libs.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            Libraries
+            ThirdParty
+          key: ${{ steps.libs.outputs.cache-primary-key }}
+
+      - name: Install ccache.
+        # After the libraries, so that none of their builds picks it up.
         run: |
+          brew install ccache
+          ccache --version | head -1 || true
+
+          # The Xcode generator does not use CMake's compiler launcher: Xcode runs these
+          # wrappers instead of clang and clang++ (CC, CXX), and links with the real ones (LD, LDPLUSPLUS).
+          dir="$RUNNER_TEMP/ccache-xcode"
+          mkdir -p "$dir"
+          for tool in clang clang++; do
+            real=$(xcrun -f "$tool")
+            printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$(command -v ccache)" "$real" > "$dir/$tool"
+            chmod +x "$dir/$tool"
+            cat "$dir/$tool"
+          done
+          echo "CCACHE_XCODE=$dir" >> "$GITHUB_ENV"
+
+      - name: Compiler cache key.
+        id: ccache-key
+        run: |
+          compiler=$(
+            {
+              echo "release xcode -fno-pch-timestamp"
+              xcodebuild -version
+              xcrun --show-sdk-version
+              xcrun clang --version | head -1 || true
+              ccache --version | head -1 || true
+            } | shasum -a 256 | cut -c1-12
+          )
+          sources=$(
+            {
+              echo "upstream $UPSTREAM_COMMIT"
+              shasum -a 256 dargram/patches/desktop.patch dargram/patches/version-desktop.patch | cut -d' ' -f1
+            } | shasum -a 256 | cut -c1-12
+          )
+          echo "prefix=ccache-desktop-macos-$compiler-" >> "$GITHUB_OUTPUT"
+          echo "sources=$sources" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the compiler cache.
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-
+            ${{ steps.ccache-key.outputs.prefix }}
+
+      - name: Build.
+        id: build
+        run: |
+          ccache --zero-stats
+
           cd tdesktop/Telegram
 
           ./configure.sh \
           -D CMAKE_CONFIGURATION_TYPES=Release \
           -D CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+          -D CMAKE_XCODE_ATTRIBUTE_CC="$CCACHE_XCODE/clang" \
+          -D CMAKE_XCODE_ATTRIBUTE_CXX="$CCACHE_XCODE/clang++" \
+          -D CMAKE_XCODE_ATTRIBUTE_LD="$(xcrun -f clang)" \
+          -D CMAKE_XCODE_ATTRIBUTE_LDPLUSPLUS="$(xcrun -f clang++)" \
+          -D CMAKE_XCODE_ATTRIBUTE_COMPILER_INDEX_STORE_ENABLE=NO \
+          -D CMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -Xclang -fno-pch-timestamp" \
+          -D CMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -Xclang -fno-pch-timestamp" \
+          -D CMAKE_OBJC_FLAGS_RELEASE="-O3 -DNDEBUG -Xclang -fno-pch-timestamp" \
+          -D CMAKE_OBJCXX_FLAGS_RELEASE="-O3 -DNDEBUG -Xclang -fno-pch-timestamp" \
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
 
           cmake --build ../out --config Release --parallel
+
+      - name: Native cache statistics.
+        id: ccache
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        run: bash dargram/.github/scripts/ccache-stats.sh
+
+      - name: Save the compiler cache.
+        if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+
+      - name: Delete older compiler caches.
+        if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+        run: bash dargram/.github/scripts/ccache-delete-older.sh ccache-desktop-macos-
 
       - name: Pack.
         run: |
           cd tdesktop/out/Release
           mv Telegram.app DarGram.app
-          ditto -c -k --sequesterRsrc --keepParent DarGram.app "$GITHUB_WORKSPACE/DarGram-macOS.zip"
+          ditto -c -k --sequesterRsrc --keepParent DarGram.app "$GITHUB_WORKSPACE/DarGram-$DARGRAM_VERSION-macOS.zip"
 
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
         with:
-          name: DarGram-macOS
-          path: DarGram-macOS.zip
+          name: DarGram-${{ env.DARGRAM_VERSION }}-macOS
+          path: DarGram-${{ env.DARGRAM_VERSION }}-macOS.zip
           if-no-files-found: error

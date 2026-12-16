@@ -1,0 +1,23 @@
+diff --git a/Telegram/SourceFiles/boxes/about_box.cpp b/Telegram/SourceFiles/boxes/about_box.cpp
+index 07feb3d..d705cd5 100644
+--- a/Telegram/SourceFiles/boxes/about_box.cpp
++++ b/Telegram/SourceFiles/boxes/about_box.cpp
+@@ -156,7 +156,8 @@ namespace {
+ [[nodiscard]] QString CurrentVersionText(
+ 		bool withCommit,
+ 		bool withArchitecture) {
+-	auto result = QString::fromLatin1(AppVersionStr);
++	// DarGram: its own version, the same as on Android. CI writes it from the VERSION file.
++	auto result = u"@DARGRAM_VERSION@"_q;
+ 	if (Core::BuildIsCanary) {
+ 		result += Core::CanaryVersionSuffix();
+ 	} else if (cAlphaVersion()) {
+@@ -177,6 +178,8 @@ namespace {
+ 		&& Core::CanaryCommitHash[0] != '\0') {
+ 		result += u" \u00B7 "_q + QLatin1String(Core::CanaryCommitHash);
+ 	}
++	// DarGram: the Telegram Desktop version it is based on.
++	result += u" (Telegram %1)"_q.arg(QString::fromLatin1(AppVersionStr));
+ 	return result;
+ }
+ 
