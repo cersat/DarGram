@@ -17,12 +17,33 @@ env:
   # Telegram for Android 13.4.6 (7421)
   UPSTREAM_COMMIT: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
   UPSTREAM_VERSION: '13.4.6'
+  # Everything outside the sources that decides what the native code compiles to.
+  # Part of the native cache key: change it together with the NDK, CMake or ABIs.
+  NATIVE_CONFIG: 'ndk 27.2.12479018; cmake 3.22.1; abi armeabi-v7a arm64-v8a x86 x86_64; RelWithDebInfo'
 
 jobs:
   build:
     name: ${{ matrix.module }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    permissions:
+      contents: read
+      # To delete older native caches, so they do not push the Gradle cache out of the 10 GB limit.
+      actions: write
+
+    env:
+      # ccache keeps the compiled objects of the native code (TMessagesProj/jni) between runs.
+      # All four modules compile the same native code (one RelWithDebInfo build for all ABIs),
+      # so they share one cache. ccache checks every compile itself (compiler, flags, sources,
+      # headers), so a stale cache can only cause a miss, never a wrong library.
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      # The four modules build in differently named .cxx folders: do not hash the folder.
+      CCACHE_NOHASHDIR: 'true'
+      # The NDK is installed again in every run, so its file times change: hash the compiler itself.
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros
+      CCACHE_MAXSIZE: 4G
 
     strategy:
       fail-fast: false
@@ -55,6 +76,52 @@ jobs:
           # media3 (settings.gradle) and all the native libraries are submodules.
           git submodule update --init --recursive --depth 1 --jobs 8
           git apply --whitespace=nowarn ../dargram/patches/android.patch
+
+      - name: Native cache key.
+        id: native
+        working-directory: telegram
+        run: |
+          # Changes whenever anything that the native build reads changes: the upstream commit
+          # (all in-tree sources of TMessagesProj/jni), every submodule commit, what the patch
+          # changes in jni and in the build.gradle files (NDK, CMake arguments, ABI filters),
+          # and NATIVE_CONFIG.
+          key=$(
+            {
+              echo "upstream $UPSTREAM_COMMIT"
+              echo "config $NATIVE_CONFIG"
+              git submodule status --recursive
+              git diff HEAD --binary -- TMessagesProj/jni ':(glob)**/build.gradle'
+              git ls-files --others --exclude-standard -z -- TMessagesProj/jni |
+                sort -z | xargs -0 -r sha256sum
+              git submodule foreach --quiet --recursive 'echo "$displaypath"; git diff HEAD --binary'
+            } | sha256sum | cut -c1-16
+          )
+          echo "Native cache key: $key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Install ccache.
+        run: |
+          for attempt in 1 2 3; do
+            if sudo apt-get update -q && sudo apt-get install -y -q ccache; then
+              ccache --version | head -1
+              exit 0
+            fi
+            echo "apt-get failed (attempt $attempt), retrying."
+            sleep 15
+          done
+          exit 1
+
+      - name: Restore the native cache.
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          # The exact key never exists: every run that compiles something saves a new entry.
+          # The newest entry for the same sources comes first, then the newest of any sources
+          # (after an upstream update most of the native code is still the same).
+          key: ccache-android-${{ steps.native.outputs.key }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-android-${{ steps.native.outputs.key }}-
+            ccache-android-
 
       - name: Set up JDK 17.
         uses: actions/setup-java@v4
@@ -108,17 +175,83 @@ jobs:
 
       - name: Build.
         working-directory: telegram
+        env:
+          # Read by CMake 3.17+ when it configures, for every native module.
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
           # Crashlytics must not upload mapping files to the upstream Firebase project.
           cat > "$RUNNER_TEMP/no-crashlytics-upload.gradle" <<'GRADLE'
           gradle.taskGraph.whenReady { graph ->
               graph.allTasks.findAll { it.name.startsWith('uploadCrashlytics') }.each { it.enabled = false }
           }
+
+          // The same launcher as a CMake argument of TMessagesProj, in case the Android Gradle
+          // plugin does not pass the environment to CMake.
+          allprojects { p ->
+              if (p.path == ':TMessagesProj') {
+                  p.pluginManager.withPlugin('com.android.library') {
+                      p.extensions.getByName('androidComponents').finalizeDsl { android ->
+                          android.defaultConfig.externalNativeBuild.cmake.arguments.addAll([
+                              '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
+                              '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
+                          ])
+                      }
+                  }
+              }
+          }
           GRADLE
+          ccache --zero-stats
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace \
             --init-script "$RUNNER_TEMP/no-crashlytics-upload.gradle" \
             ${{ matrix.tasks }}
+
+      - name: Native cache statistics.
+        id: ccache
+        if: ${{ !cancelled() }}
+        run: |
+          ccache --show-stats --verbose || true
+          stats=$(ccache --print-stats || true)
+          get() { echo "$stats" | awk -v k="$1" '$1 == k { n = $2 } END { print n + 0 }'; }
+          misses=$(get cache_miss)
+          hits=$(( $(get direct_cache_hit) + $(get preprocessed_cache_hit) ))
+          echo "Native compiles: $hits from the cache, $misses compiled."
+          if [ $(( hits + misses )) -eq 0 ]; then
+            echo "::warning::ccache saw no compiles: the native code was built without the cache."
+          fi
+          echo "misses=$misses" >> "$GITHUB_OUTPUT"
+
+      # Saved even when the build failed later, so the compiled part is not lost.
+      # Not saved when everything came from the cache: the restored entry is already complete.
+      - name: Save the native cache.
+        if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-android-${{ steps.native.outputs.key }}-${{ github.run_id }}
+
+      - name: Delete older native caches.
+        if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ccache-android-${{ steps.native.outputs.key }}-${{ github.run_id }}
+        run: |
+          # Only once this run's entry exists: the four modules save the same key, one of them wins.
+          for attempt in 1 2 3 4 5 6; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$KEEP" --jq '.actions_caches[].key' | grep -qx "$KEEP"; then
+              gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=ccache-android-&per_page=100" \
+                --jq ".actions_caches[] | select(.key != \"$KEEP\") | .id" |
+                while read -r id; do
+                  gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" > /dev/null && echo "Deleted cache $id."
+                done
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "This run's native cache is not there, nothing deleted."
 
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
