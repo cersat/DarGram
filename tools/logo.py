@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# DarGram logo: yellow tile with a dark folded paper dart and a dotted trail.
+# DarGram logo: yellow tile with a dark folded paper dart and a dashed trail.
 # One geometry, several outputs: SVG sources, Android launcher icons, Desktop icons.
 #
 #	python3 logo.py svg <dir>              write dargram.svg, dargram_plane.svg, dargram_mono.svg
@@ -13,21 +13,30 @@ import os
 import struct
 import sys
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 # Geometry in tile units (0..1, the visible square of the icon).
-NOSE = (0.785, 0.205)
-LEFT = (0.205, 0.455)
-FOLD = (0.500, 0.565)
-TAIL = (0.590, 0.820)
-KEEL = (0.462, 0.648)
-TRAIL = [((0.385, 0.692), 0.036), ((0.303, 0.757), 0.029), ((0.228, 0.812), 0.022)]
-TRAIL_ALPHA = [0.9, 0.65, 0.4]
+# A folded paper dart climbing at 35 degrees: near wing (NOSE, LEFT, FOLD), far flap
+# (NOSE, FOLD, TAIL) and the keel under the fold (FOLD, TAIL, KEEL). The plane and its
+# trail are centred together in the tile, slightly below the middle for optical balance.
+NOSE = (0.845, 0.213)
+LEFT = (0.225, 0.382)
+FOLD = (0.559, 0.458)
+TAIL = (0.555, 0.727)
+KEEL = (0.491, 0.594)
+# Dashed trail behind the fold: (start, end, opacity); dashes have round caps.
+TRAIL = [((0.452, 0.536), (0.385, 0.587), 0.85), ((0.335, 0.626), (0.285, 0.667), 0.6), ((0.238, 0.706), (0.208, 0.731), 0.35)]
+TRAIL_WIDTH = 0.034
+TRAIL_MIN_PX = 40  # smaller icons drop the trail so the plane stays readable
 CORNER = 0.225  # rounded square corner radius, tile units
+# Schemes drawn as a round badge: plane alone, centred, with a soft shadow and no trail.
+ROUND_OFF = (0.5 - 0.535 * 0.95, 0.5 - 0.47 * 0.95)
+ROUND_SCALE = 0.95
+SHADOW = ((0.01, 0.025), 0.02, (120, 60, 0, 90))  # offset, blur radius, colour (tile units)
 
 # Colour schemes: background gradient (top, bottom) and plane faces (upper, right, keel)
 SCHEMES = {
-	'default': (('#FFD84D', '#FFA41B'), ('#26262C', '#43434C', '#121216')),
+	'default': (('#FFE066', '#FFB300'), ('#FFFFFF', '#F1F1F4', '#D6D6DE')),
 	'vintage': (('#F4E5C6', '#D8B985'), ('#5A3A1E', '#7A5530', '#3A2412')),
 	'aqua': (('#7EF0E3', '#22B2C4'), ('#1C2A30', '#33464F', '#0E171B')),
 	'premium': (('#FF7AD9', '#8A7CFF'), ('#FFFFFF', '#E9E4FF', '#C9C0F2')),
@@ -35,6 +44,8 @@ SCHEMES = {
 	'nox': (('#3A3C44', '#17181C'), ('#FFC933', '#FFE07A', '#D99A00')),
 	'green': (('#8CE57E', '#2FA352'), ('#1E2A1F', '#344A36', '#0F1A10')),
 }
+# every colour scheme is drawn as a round badge (plane alone, centred, soft shadow, no trail)
+ROUND = set(SCHEMES)
 
 
 def hex2rgb(h):
@@ -44,22 +55,24 @@ def hex2rgb(h):
 
 # ---------------------------------------------------------------- SVG
 
-def svg_plane(scheme, size, off=0.0, scale=1.0, mono=False):
+def svg_plane(scheme, size, off=0.0, scale=1.0, mono=False, trail=True):
 	bg, faces = SCHEMES[scheme]
 
-	def p(pt):
-		return '%.2f,%.2f' % ((off + pt[0] * scale) * size, (off + pt[1] * scale) * size)
+	ox, oy = off if isinstance(off, tuple) else (off, off)
 
-	def c(pt, r):
-		return 'cx="%.2f" cy="%.2f" r="%.2f"' % ((off + pt[0] * scale) * size, (off + pt[1] * scale) * size, r * scale * size)
+	def p(pt):
+		return '%.2f,%.2f' % ((ox + pt[0] * scale) * size, (oy + pt[1] * scale) * size)
 
 	fill = ['#000000'] * 3 if mono else faces
 	out = []
 	out.append('\t<polygon points="%s %s %s" fill="%s"/>' % (p(NOSE), p(FOLD), p(TAIL), fill[1]))
 	out.append('\t<polygon points="%s %s %s" fill="%s"/>' % (p(FOLD), p(TAIL), p(KEEL), fill[2]))
 	out.append('\t<polygon points="%s %s %s" fill="%s"/>' % (p(NOSE), p(LEFT), p(FOLD), fill[0]))
-	for (pt, r), a in zip(TRAIL, TRAIL_ALPHA):
-		out.append('\t<circle %s fill="%s" fill-opacity="%.2f"/>' % (c(pt, r), fill[0], 1.0 if mono else a))
+	if trail:
+		for a, b, alpha in TRAIL:
+			out.append('\t<line x1="%s" y1="%s" x2="%s" y2="%s" stroke="%s" stroke-opacity="%.2f" stroke-width="%.2f" stroke-linecap="round"/>' % (
+				p(a).split(',')[0], p(a).split(',')[1], p(b).split(',')[0], p(b).split(',')[1],
+				fill[0], 1.0 if mono else alpha, TRAIL_WIDTH * scale * size))
 	return '\n'.join(out)
 
 
@@ -75,18 +88,26 @@ def write_svg(dirpath):
 			<stop offset="0" stop-color="%s"/>
 			<stop offset="1" stop-color="%s"/>
 		</linearGradient>
+		<filter id="sh" x="-20%%" y="-20%%" width="140%%" height="140%%">
+			<feGaussianBlur stdDeviation="%.2f"/>
+		</filter>
 	</defs>
-	<rect width="512" height="512" rx="%.1f" ry="%.1f" fill="url(#bg)"/>
+	<circle cx="256" cy="256" r="256" fill="url(#bg)"/>
+	<g transform="translate(%.2f %.2f)" filter="url(#sh)" opacity="%.2f">
+%s
+	</g>
 %s
 </svg>
-''' % (bg[0], bg[1], r, r, svg_plane('default', s))
+''' % (bg[0], bg[1], SHADOW[1] * ROUND_SCALE * s, SHADOW[0][0] * ROUND_SCALE * s, SHADOW[0][1] * ROUND_SCALE * s, SHADOW[2][3] / 255,
+		svg_plane('default', s, ROUND_OFF, ROUND_SCALE, mono=True, trail=False).replace('#000000', '#%02X%02X%02X' % SHADOW[2][:3]),
+		svg_plane('default', s, ROUND_OFF, ROUND_SCALE, trail=False))
 	with open(os.path.join(dirpath, 'dargram.svg'), 'w') as f:
 		f.write(full)
 	plane = '''<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
 	<!-- DarGram plane without the tile, for light or custom backgrounds. -->
 %s
 </svg>
-''' % svg_plane('default', s)
+''' % svg_plane('default', s, ROUND_OFF, ROUND_SCALE, trail=False)
 	with open(os.path.join(dirpath, 'dargram_plane.svg'), 'w') as f:
 		f.write(plane)
 	mono = '''<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
@@ -125,14 +146,27 @@ def rounded_mask(size, radius, shape):
 	return m
 
 
-def draw_plane(img, scheme, off, scale, mono=None, gap=0.0):
+def draw_plane(img, scheme, off, scale, mono=None, gap=0.0, trail=True):
 	# off/scale map tile units to image units: x_img = (off + x * scale) * W
 	W = img.size[0]
 	bg, faces = SCHEMES[scheme]
+	ox, oy = off if isinstance(off, tuple) else (off, off)
+	if scheme in ROUND and mono is None:
+		# badge style: plane re-centred without its trail, soft shadow under it
+		ox, oy = ox + ROUND_OFF[0] * scale, oy + ROUND_OFF[1] * scale
+		scale = scale * ROUND_SCALE
+		trail = False
+		(sx, sy), blur, shc = SHADOW
+		sh = Image.new('RGBA', img.size, (0, 0, 0, 0))
+		sd = ImageDraw.Draw(sh)
+		Ps = lambda pt: ((ox + sx * scale + pt[0] * scale) * W, (oy + sy * scale + pt[1] * scale) * W)
+		for tri in ((NOSE, FOLD, TAIL), (FOLD, TAIL, KEEL), (NOSE, LEFT, FOLD)):
+			sd.polygon([Ps(p) for p in tri], fill=shc)
+		img.alpha_composite(sh.filter(ImageFilter.GaussianBlur(blur * scale * W)))
 	d = ImageDraw.Draw(img, 'RGBA')
 
 	def P(pt):
-		return ((off + pt[0] * scale) * W, (off + pt[1] * scale) * W)
+		return ((ox + pt[0] * scale) * W, (oy + pt[1] * scale) * W)
 
 	def col(h, a=1.0):
 		if mono is not None:
@@ -146,10 +180,17 @@ def draw_plane(img, scheme, off, scale, mono=None, gap=0.0):
 		# thin transparent cut along the fold, so one-colour icons still show two wings
 		w = max(1, int(gap * scale * W))
 		d.line([P(NOSE), P(FOLD)], fill=(0, 0, 0, 0), width=w)
-	for (pt, r), a in zip(TRAIL, TRAIL_ALPHA):
-		x, y = P(pt)
-		rr = r * scale * W
-		d.ellipse((x - rr, y - rr, x + rr, y + rr), fill=col(faces[0], a))
+	if trail:
+		w = TRAIL_WIDTH * scale * W
+		for a, b, alpha in TRAIL:
+			# each dash on its own layer, so the round caps do not darken where they overlap the line
+			layer = Image.new('RGBA', img.size, (0, 0, 0, 0))
+			ld = ImageDraw.Draw(layer)
+			c = col(faces[0], alpha)
+			ld.line([P(a), P(b)], fill=c, width=max(1, int(round(w))))
+			for x, y in (P(a), P(b)):
+				ld.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=c)
+			img.alpha_composite(layer)
 
 
 def render_tile(scheme, size, shape='rounded', margin=0.0):
@@ -159,10 +200,12 @@ def render_tile(scheme, size, shape='rounded', margin=0.0):
 	inner = int(round(S * (1 - 2 * margin)))
 	start = (S - inner) // 2
 	bg, faces = SCHEMES[scheme]
+	if scheme in ROUND:
+		shape = 'circle'
 	tile = gradient(inner, bg[0], bg[1])
 	layer = Image.new('RGBA', (inner, inner), (0, 0, 0, 0))
 	layer.paste(tile, (0, 0), rounded_mask(inner, CORNER * inner, shape))
-	draw_plane(layer, scheme, 0.0, 1.0)
+	draw_plane(layer, scheme, 0.0, 1.0, trail=size >= TRAIL_MIN_PX)
 	canvas.paste(layer, (start, start), layer)
 	return canvas.resize((size, size), Image.LANCZOS)
 
@@ -184,14 +227,25 @@ def render_background(scheme, size):
 	return gradient(size, bg[0], bg[1])
 
 
+def plane_fit(pad, extra=0.0):
+	# offset and scale that centre the plane (without its trail) in a square with `pad` margins
+	pts = (NOSE, LEFT, FOLD, TAIL, KEEL)
+	x0 = min(p[0] for p in pts)
+	x1 = max(p[0] for p in pts)
+	y0 = min(p[1] for p in pts)
+	y1 = max(p[1] for p in pts)
+	scale = (1 - 2 * pad) / (max(x1 - x0, y1 - y0) + extra)
+	ox = 0.5 - (x0 + x1) / 2 * scale
+	oy = 0.5 - (y0 + y1) / 2 * scale
+	return (ox, oy), scale
+
+
 def render_mono(size, color=(255, 255, 255), pad=0.0):
-	# notification icon: plane silhouette in one colour, cut along the fold
+	# notification icon: plane silhouette in one colour, cut along the fold, no trail
 	S = size * SS
 	img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
-	# tighten: the plane spans roughly 0.2..0.8 of the tile, enlarge it to fill the icon
-	scale = 1.3 * (1 - 2 * pad)
-	off = -0.15 * (1 - 2 * pad) + pad
-	draw_plane(img, 'default', off, scale, mono=color + (None,), gap=0.03)
+	off, scale = plane_fit(pad)
+	draw_plane(img, 'default', off, scale, mono=color + (None,), gap=0.03, trail=False)
 	return img.resize((size, size), Image.LANCZOS)
 
 
@@ -232,20 +286,17 @@ def vector_path_triangle(a, b, c):
 	return 'M%s L%s L%s Z' % (f(a), f(b), f(c))
 
 
-def vector_path_circle(pt, r):
-	x = (ADAPTIVE_OFF + pt[0] * ADAPTIVE_SCALE) * 108
-	y = (ADAPTIVE_OFF + pt[1] * ADAPTIVE_SCALE) * 108
-	rr = r * ADAPTIVE_SCALE * 108
-	return 'M%.3f,%.3f m-%.3f,0 a%.3f,%.3f 0 1,0 %.3f,0 a%.3f,%.3f 0 1,0 -%.3f,0' % (x, y, rr, rr, rr, rr * 2, rr, rr, rr * 2)
+def vector_point(pt):
+	return '%.3f,%.3f' % ((ADAPTIVE_OFF + pt[0] * ADAPTIVE_SCALE) * 108, (ADAPTIVE_OFF + pt[1] * ADAPTIVE_SCALE) * 108)
 
 
 def android_mono_vector():
-	paths = [
-		vector_path_triangle(NOSE, FOLD, TAIL),
-		vector_path_triangle(FOLD, TAIL, KEEL),
-		vector_path_triangle(NOSE, LEFT, FOLD),
-	] + [vector_path_circle(pt, r) for pt, r in TRAIL]
-	body = '\n'.join('\t<path\n\t\tandroid:fillColor="#FFFFFFFF"\n\t\tandroid:pathData="%s" />' % p for p in paths)
+	# one colour: keep a thin cut along the fold so the two wings stay apart
+	paths = [vector_path_triangle(a, b, c) for a, b, c in gap_triangles(0.02)]
+	body = ['\t<path\n\t\tandroid:fillColor="#FFFFFFFF"\n\t\tandroid:pathData="%s" />' % p for p in paths]
+	width = TRAIL_WIDTH * ADAPTIVE_SCALE * 108
+	for a, b, alpha in TRAIL:
+		body.append('\t<path\n\t\tandroid:strokeColor="#FFFFFFFF"\n\t\tandroid:strokeAlpha="%.2f"\n\t\tandroid:strokeWidth="%.3f"\n\t\tandroid:strokeLineCap="round"\n\t\tandroid:pathData="M%s L%s" />' % (alpha, width, vector_point(a), vector_point(b)))
 	return '''<?xml version="1.0" encoding="utf-8"?>
 <!-- DarGram plane, monochrome layer of the adaptive launcher icon -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -255,7 +306,7 @@ def android_mono_vector():
 	android:viewportHeight="108">
 %s
 </vector>
-''' % body
+''' % '\n'.join(body)
 
 
 def android_gradient_xml(scheme):
@@ -407,10 +458,10 @@ def gap_triangles(gap):
 
 def tray_svg(size, badge):
 	# plane fills the 16x16 box; the badge sits bottom left like Telegram Desktop expects
-	scale = 1.38
-	off = -0.205
+	(ox, oy), scale = plane_fit(0.04)
+
 	def P(pt):
-		return '%.3f,%.3f' % ((off + pt[0] * scale) * size, (off + pt[1] * scale) * size + 0.6)
+		return '%.3f,%.3f' % ((ox + pt[0] * scale) * size, (oy + pt[1] * scale) * size)
 	polys = '\n'.join('\t\t<polygon points="%s %s %s" fill="#FFFFFF"/>' % (P(a), P(b), P(c)) for a, b, c in gap_triangles(0.022))
 	b = ''
 	if badge == 'attention':
@@ -430,10 +481,9 @@ def render_tray(size):
 	S = size * SS
 	img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
 	d = ImageDraw.Draw(img)
-	scale = 1.38
-	off = -0.205
+	(ox, oy), scale = plane_fit(0.04)
 	for tri in gap_triangles(0.022):
-		d.polygon([((off + x * scale) * S, (off + y * scale) * S + 0.6 / 16 * S) for x, y in tri], fill=(255, 255, 255, 255))
+		d.polygon([((ox + x * scale) * S, (oy + y * scale) * S) for x, y in tri], fill=(255, 255, 255, 255))
 	return img.resize((size, size), Image.LANCZOS)
 
 
@@ -484,13 +534,21 @@ def write_icns(path):
 
 
 def preview(path):
+	# top row: every colour scheme; bottom row: the main icon at small sizes, notification and tray icons
 	cols = []
 	for scheme in SCHEMES:
 		cols.append(render_tile(scheme, 192, 'rounded', margin=1 / 24))
-	cols.append(render_mono(96, pad=1 / 12).resize((192, 192)))
-	sheet = Image.new('RGBA', (192 * len(cols) + 16 * (len(cols) + 1), 224), (30, 30, 34, 255))
+	cols.append(render_mono(96, pad=1 / 12).resize((192, 192), Image.LANCZOS))
+	width = 192 * len(cols) + 16 * (len(cols) + 1)
+	sheet = Image.new('RGBA', (width, 224 + 144), (30, 30, 34, 255))
 	for i, im in enumerate(cols):
 		sheet.paste(im, (16 + i * 208, 16), im)
+	x = 16
+	small = [render_tile('default', s, 'rounded', margin=1 / 24) for s in (128, 64, 48, 32, 24, 16)]
+	small += [render_mono(24, pad=1 / 12), render_tray(22)]
+	for im in small:
+		sheet.paste(im, (x, 224 + (128 - im.size[1]) // 2), im)
+		x += im.size[0] + 24
 	sheet.save(path)
 
 

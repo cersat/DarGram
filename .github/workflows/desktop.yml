@@ -441,12 +441,16 @@ jobs:
           rem run the compiler through ccache (the upstream Windows workflow builds both ways).
           rem With -G the architecture comes from the Native Tools Command Prompt, not from an argument.
           rem No debug information: only DarGram.exe is uploaded, and the objects stay small in the cache.
+          rem Dnsapi.lib: the HTTP block of DarGram automation uses QNetworkAccessManager, which pulls
+          rem Qt's DNS lookup (qdnslookup_win) into the link. Telegram itself never does, so its CMake
+          rem files do not link Dnsapi.lib (CMake adds /machine to this value itself).
           call configure.bat ^
           -G "Ninja Multi-Config" ^
           -D CMAKE_CONFIGURATION_TYPES=Release ^
           -D CMAKE_C_COMPILER_LAUNCHER=%CCACHE_EXE% ^
           -D CMAKE_CXX_COMPILER_LAUNCHER=%CCACHE_EXE% ^
           -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+          -D CMAKE_EXE_LINKER_FLAGS_INIT=Dnsapi.lib ^
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
           if errorlevel 1 exit /b 1
 
