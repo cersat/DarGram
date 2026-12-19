@@ -493,7 +493,9 @@ jobs:
 
   macos:
     name: macOS
-    runs-on: macos-latest
+    # Intel: the arm64 runners (macos-latest) often get no free machine and GitHub cancels the job
+    # after 15 minutes. The build is universal (x86_64 and arm64) on either.
+    runs-on: macos-26-intel
     timeout-minutes: 360
 
     env:
@@ -545,8 +547,8 @@ jobs:
           path: |
             Libraries
             ThirdParty
-          key: ${{ runner.os }}-libs-release-${{ hashFiles('tdesktop/Telegram/build/prepare/prepare.py') }}
-          restore-keys: ${{ runner.os }}-libs-release-
+          key: ${{ runner.os }}-${{ runner.arch }}-libs-release-${{ hashFiles('tdesktop/Telegram/build/prepare/prepare.py') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-libs-release-
 
       - name: Libraries.
         run: ./tdesktop/Telegram/build/prepare/mac.sh silent
@@ -589,6 +591,7 @@ jobs:
           compiler=$(
             {
               echo "release xcode -fno-pch-timestamp"
+              uname -m
               xcodebuild -version
               xcrun --show-sdk-version
               xcrun clang --version | head -1 || true
