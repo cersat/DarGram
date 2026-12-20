@@ -35147,10 +35147,10 @@ index 00000000..e7ca7952
 +} // namespace DarGram
 diff --git a/Telegram/SourceFiles/dargram/dargram_settings.cpp b/Telegram/SourceFiles/dargram/dargram_settings.cpp
 new file mode 100644
-index 00000000..002636ad
+index 00000000..05d68043
 --- /dev/null
 +++ b/Telegram/SourceFiles/dargram/dargram_settings.cpp
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,823 @@
 +/*
 +This file is part of DarGram, a modification of Telegram Desktop.
 +
@@ -35159,18 +35159,24 @@ index 00000000..002636ad
 +*/
 +#include "dargram/dargram_settings.h"
 +
++#include "api/api_text_entities.h"
 +#include "dargram/dargram_automation.h"
++#include "data/data_media_types.h"
 +#include "data/data_session.h"
 +#include "history/history.h"
++#include "data/data_forum_topic.h"
 +#include "history/history_item.h"
++#include "history/history_item_components.h"
 +#include "lang/lang_instance.h"
 +#include "main/main_session.h"
 +#include "settings.h"
 +#include "ui/userpic_view.h"
 +#include "styles/style_chat.h"
 +
++#include <QtCore/QDataStream>
 +#include <QtCore/QDir>
 +#include <QtCore/QFile>
++#include <QtCore/QSaveFile>
 +#include <QtCore/QRegularExpression>
 +
 +namespace DarGram {
@@ -35213,6 +35219,29 @@ index 00000000..002636ad
 +
 +constexpr auto kWordFilterListKey = "word_filter_list";
 +
++// Deleted messages kept on disk, so they come back after a restart.
++constexpr auto kDeletedMagic = quint32(0x4C444744); // "DGDL"
++constexpr auto kDeletedVersion = qint32(2); // 2: thread of the message.
++constexpr auto kDeletedLimit = 20000; // Per account, the oldest go first.
++
++enum class DeletedFlag : qint32 {
++	Out = 0x01,
++	Post = 0x02,
++	TopicPost = 0x04,
++};
++
++struct DeletedMessage {
++	PeerId from = 0;
++	TimeId date = 0;
++	qint32 flags = 0;
++	TextWithTags text;
++	MsgId replyTo = 0; // In the same chat, 0 for none.
++	MsgId replyTop = 0; // Root of the topic or the comments thread.
++};
++
++using DeletedInPeer = base::flat_map<MsgId, DeletedMessage>;
++using DeletedInSession = base::flat_map<PeerId, DeletedInPeer>;
++
 +[[nodiscard]] const ValueInfo &LookupValue(Value value) {
 +	for (const auto &info : kValues) {
 +		if (info.value == value) {
@@ -35240,6 +35269,8 @@ index 00000000..002636ad
 +		not_null<const HistoryItem*>,
 +		FilterCacheEntry> filterCache;
 +	base::flat_map<uint64, base::flat_set<FullMsgId>> deleted;
++	base::flat_map<uint64, DeletedInSession> saved;
++	bool deletedLoaded = false;
 +};
 +
 +[[nodiscard]] State &CurrentState() {
@@ -35253,6 +35284,10 @@ index 00000000..002636ad
 +
 +[[nodiscard]] QString SettingsPath() {
 +	return SettingsFolder() + u"dargram_settings"_q;
++}
++
++[[nodiscard]] QString DeletedPath() {
++	return SettingsFolder() + u"dargram_deleted"_q;
 +}
 +
 +[[nodiscard]] std::vector<QString> ParseWords(const QString &list) {
@@ -35347,6 +35382,290 @@ index 00000000..002636ad
 +		|| file.write(data) != data.size()) {
 +		LOG(("DarGram Error: Could not write settings."));
 +	}
++}
++
++void EnsureDeletedLoaded() {
++	auto &state = CurrentState();
++	if (state.deletedLoaded || cWorkingDir().isEmpty()) {
++		return;
++	}
++	state.deletedLoaded = true;
++	auto file = QFile(DeletedPath());
++	if (!file.open(QIODevice::ReadOnly)) {
++		return;
++	}
++	auto stream = QDataStream(&file);
++	stream.setVersion(QDataStream::Qt_5_1);
++	auto magic = quint32();
++	auto version = qint32();
++	auto count = qint32();
++	stream >> magic >> version >> count;
++	if (stream.status() != QDataStream::Ok
++		|| magic != kDeletedMagic
++		|| version < 1
++		|| version > kDeletedVersion
++		|| count < 0) {
++		LOG(("DarGram Error: Bad deleted messages file."));
++		return;
++	}
++	for (auto i = 0; i != count; ++i) {
++		auto session = quint64();
++		auto peer = quint64();
++		auto id = qint64();
++		auto from = quint64();
++		auto date = qint32();
++		auto flags = qint32();
++		auto text = QString();
++		auto tags = QByteArray();
++		auto replyTo = qint64();
++		auto replyTop = qint64();
++		stream
++			>> session
++			>> peer
++			>> id
++			>> from
++			>> date
++			>> flags
++			>> text
++			>> tags;
++		if (version >= 2) {
++			stream >> replyTo >> replyTop;
++		}
++		if (stream.status() != QDataStream::Ok) {
++			LOG(("DarGram Error: Broken deleted messages file."));
++			break;
++		}
++		const auto peerId = DeserializePeerId(peer);
++		if (!session || !peerId || id <= 0) {
++			continue;
++		}
++		state.saved[session][peerId][MsgId(id)] = DeletedMessage{
++			.from = DeserializePeerId(from),
++			.date = TimeId(date),
++			.flags = flags,
++			.text = TextWithTags{
++				text,
++				TextUtilities::DeserializeTags(tags, text.size()),
++			},
++			.replyTo = MsgId(replyTo),
++			.replyTop = MsgId(replyTop),
++		};
++		state.deleted[session].emplace(FullMsgId(peerId, MsgId(id)));
++	}
++}
++
++void SaveDeleted() {
++	const auto &state = CurrentState();
++	if (cWorkingDir().isEmpty() || !QDir().mkpath(SettingsFolder())) {
++		LOG(("DarGram Error: Could not create settings folder."));
++		return;
++	}
++	auto count = 0;
++	for (const auto &[session, peers] : state.saved) {
++		for (const auto &[peer, messages] : peers) {
++			count += int(messages.size());
++		}
++	}
++	auto file = QSaveFile(DeletedPath());
++	if (!file.open(QIODevice::WriteOnly)) {
++		LOG(("DarGram Error: Could not write deleted messages."));
++		return;
++	}
++	auto stream = QDataStream(&file);
++	stream.setVersion(QDataStream::Qt_5_1);
++	stream << kDeletedMagic << kDeletedVersion << qint32(count);
++	for (const auto &[session, peers] : state.saved) {
++		for (const auto &[peer, messages] : peers) {
++			for (const auto &[id, message] : messages) {
++				stream
++					<< quint64(session)
++					<< SerializePeerId(peer)
++					<< qint64(id.bare)
++					<< SerializePeerId(message.from)
++					<< qint32(message.date)
++					<< message.flags
++					<< message.text.text
++					<< TextUtilities::SerializeTags(message.text.tags)
++					<< qint64(message.replyTo.bare)
++					<< qint64(message.replyTop.bare);
++			}
++		}
++	}
++	if (stream.status() != QDataStream::Ok || !file.commit()) {
++		LOG(("DarGram Error: Could not write deleted messages."));
++	}
++}
++
++// Drops the oldest messages of the account above the limit.
++void LimitDeleted(uint64 session) {
++	auto &state = CurrentState();
++	auto &peers = state.saved[session];
++	auto all = std::vector<std::pair<TimeId, FullMsgId>>();
++	for (const auto &[peer, messages] : peers) {
++		for (const auto &[id, message] : messages) {
++			all.emplace_back(message.date, FullMsgId(peer, id));
++		}
++	}
++	if (int(all.size()) <= kDeletedLimit) {
++		return;
++	}
++	ranges::sort(all);
++	const auto remove = int(all.size()) - kDeletedLimit;
++	auto &deleted = state.deleted[session];
++	for (auto i = 0; i != remove; ++i) {
++		const auto &itemId = all[i].second;
++		const auto j = peers.find(itemId.peer);
++		if (j != end(peers)) {
++			j->second.remove(itemId.msg);
++			if (j->second.empty()) {
++				peers.erase(j);
++			}
++		}
++		deleted.remove(itemId);
++	}
++}
++
++[[nodiscard]] DeletedMessage SerializeDeleted(
++		not_null<HistoryItem*> item) {
++	auto text = TextWithEntities();
++	if (const auto media = item->media()) {
++		// Media itself is not kept, only what it was and its caption.
++		auto caption = item->originalText();
++		text.append(u"["_q).append(media->notificationText()).append(
++			caption.text.isEmpty() ? u"]"_q : u"] "_q);
++		text.append(std::move(caption));
++	} else {
++		text = item->originalText();
++	}
++	const auto peer = item->history()->peer;
++	const auto from = item->from();
++	auto flags = qint32(0);
++	if (item->out()) {
++		flags |= qint32(DeletedFlag::Out);
++	}
++	if (item->isPost()) {
++		flags |= qint32(DeletedFlag::Post);
++	}
++	auto replyTo = MsgId();
++	auto replyTop = MsgId();
++	if (const auto reply = item->Get<HistoryMessageReply>()) {
++		if (reply->topicPost()) {
++			flags |= qint32(DeletedFlag::TopicPost);
++		}
++		if (!reply->externalPeerId()) {
++			replyTo = reply->messageId();
++			replyTop = reply->topMessageId();
++		} else if (reply->topicPost()) {
++			// A reply to another chat keeps only the topic it was in.
++			replyTop = reply->topMessageId();
++		}
++	}
++	return DeletedMessage{
++		.from = (from != peer) ? from->id : PeerId(),
++		.date = item->date(),
++		.flags = flags,
++		.text = TextWithTags{
++			text.text,
++			TextUtilities::ConvertEntitiesToTextTags(text.entities),
++		},
++		.replyTo = replyTo,
++		.replyTop = replyTop,
++	};
++}
++
++[[nodiscard]] MTPMessageReplyHeader PrepareDeletedReply(
++		const DeletedMessage &message) {
++	using Flag = MTPDmessageReplyHeader::Flag;
++	const auto id = message.replyTo ? message.replyTo : message.replyTop;
++	if (!id) {
++		return MTPMessageReplyHeader();
++	}
++	const auto top = (message.replyTop && message.replyTop != id)
++		? message.replyTop
++		: MsgId();
++	const auto topicPost = (message.flags & qint32(DeletedFlag::TopicPost));
++	return MTP_messageReplyHeader(
++		MTP_flags(Flag::f_reply_to_msg_id
++			| (top ? Flag::f_reply_to_top_id : Flag())
++			| (topicPost ? Flag::f_forum_topic : Flag())),
++		MTP_int(id.bare),
++		MTPPeer(), // reply_to_peer_id
++		MTPMessageFwdHeader(), // reply_from
++		MTPMessageMedia(), // reply_media
++		MTP_int(top.bare),
++		MTPstring(), // quote_text
++		MTPVector<MTPMessageEntity>(), // quote_entities
++		MTPint(), // quote_offset
++		MTPint(), // todo_item_id
++		MTPbytes(), // poll_option
++		MTPVector<MTPRichText>()); // quote_rich
++}
++
++// Same check as HistoryItem::inThread(), made from what is kept on disk.
++[[nodiscard]] bool DeletedInThread(
++		not_null<History*> history,
++		const DeletedMessage &message,
++		MsgId rootId) {
++	if (message.replyTop == rootId) {
++		return true;
++	}
++	return history->peer->isForum()
++		&& (rootId == Data::ForumTopic::kGeneralId)
++		&& !(message.flags & qint32(DeletedFlag::TopicPost));
++}
++
++[[nodiscard]] MTPMessage PrepareDeleted(
++		not_null<Main::Session*> session,
++		PeerId peer,
++		MsgId id,
++		const DeletedMessage &message) {
++	using Flag = MTPDmessage::Flag;
++	const auto entities = Api::EntitiesToMTP(
++		session,
++		TextUtilities::ConvertTextTagsToEntities(message.text.tags),
++		Api::ConvertOption::SkipLocal);
++	const auto reply = PrepareDeletedReply(message);
++	const auto flags = (message.from ? Flag::f_from_id : Flag())
++		| ((message.replyTo || message.replyTop) ? Flag::f_reply_to : Flag())
++		| ((message.flags & qint32(DeletedFlag::Out)) ? Flag::f_out : Flag())
++		| ((message.flags & qint32(DeletedFlag::Post)) ? Flag::f_post : Flag())
++		| (entities.v.isEmpty() ? Flag() : Flag::f_entities);
++	return MTP_message(
++		MTP_flags(flags),
++		MTP_int(id.bare),
++		message.from ? peerToMTP(message.from) : MTPPeer(),
++		MTPint(), // from_boosts_applied
++		MTPstring(), // from_rank
++		peerToMTP(peer),
++		MTPPeer(), // saved_peer_id
++		MTPMessageFwdHeader(),
++		MTPlong(), // via_bot_id
++		MTPlong(), // via_business_bot_id
++		MTPPeer(), // guestchat_via_from
++		reply,
++		MTP_int(message.date),
++		MTP_string(message.text.text),
++		MTPMessageMedia(),
++		MTPReplyMarkup(),
++		entities,
++		MTPint(), // views
++		MTPint(), // forwards
++		MTPMessageReplies(),
++		MTPint(), // edit_date
++		MTPstring(), // post_author
++		MTPlong(), // grouped_id
++		MTPMessageReactions(),
++		MTPVector<MTPRestrictionReason>(),
++		MTPint(), // ttl_period
++		MTPint(), // quick_reply_shortcut_id
++		MTPlong(), // effect
++		MTPFactCheck(),
++		MTPint(), // report_delivery_until_date
++		MTPlong(), // paid_message_stars
++		MTPSuggestedPost(),
++		MTPint(), // schedule_repeat_period
++		MTPstring(), // summary_from_language
++		MTPRichMessage());
 +}
 +
 +[[nodiscard]] bool IsRussian() {
@@ -35546,9 +35865,14 @@ index 00000000..002636ad
 +	if (!KeepDeleted()) {
 +		return ids;
 +	}
-+	auto &deleted = CurrentState().deleted[session->uniqueId()];
++	EnsureDeletedLoaded();
++	auto &state = CurrentState();
++	const auto sessionId = session->uniqueId();
++	auto &deleted = state.deleted[sessionId];
++	auto &saved = state.saved[sessionId];
 +	auto &owner = session->data();
 +	auto result = QVector<MTPint>();
++	auto changed = false;
 +	for (const auto &id : ids) {
 +		const auto item = peerId
 +			? owner.message(peerId, id.v)
@@ -35557,26 +35881,105 @@ index 00000000..002636ad
 +			result.push_back(id);
 +			continue;
 +		}
-+		if (deleted.emplace(item->fullId()).second) {
++		const auto itemId = item->fullId();
++		saved[itemId.peer][itemId.msg] = SerializeDeleted(item);
++		changed = true;
++		if (deleted.emplace(itemId).second) {
 +			owner.requestItemViewRefresh(item);
 +		}
++	}
++	if (changed) {
++		LimitDeleted(sessionId);
++		SaveDeleted();
 +	}
 +	return result;
 +}
 +
 +bool IsMessageDeleted(not_null<const HistoryItem*> item) {
++	EnsureDeletedLoaded();
 +	const auto &all = CurrentState().deleted;
 +	const auto i = all.find(item->history()->session().uniqueId());
 +	return (i != end(all)) && i->second.contains(item->fullId());
 +}
 +
++void ForgetDeletedMessage(not_null<HistoryItem*> item) {
++	if (!item->isRegular()) {
++		return;
++	}
++	EnsureDeletedLoaded();
++	auto &state = CurrentState();
++	const auto sessionId = item->history()->session().uniqueId();
++	const auto itemId = item->fullId();
++	const auto i = state.saved.find(sessionId);
++	if (i == end(state.saved)) {
++		return;
++	}
++	const auto j = i->second.find(itemId.peer);
++	if (j == end(i->second) || !j->second.remove(itemId.msg)) {
++		return;
++	}
++	if (j->second.empty()) {
++		i->second.erase(j);
++	}
++	const auto k = state.deleted.find(sessionId);
++	if (k != end(state.deleted)) {
++		k->second.remove(itemId);
++	}
++	SaveDeleted();
++}
++
++QVector<MTPMessage> AddKeptDeleted(
++		not_null<History*> history,
++		const QVector<MTPMessage> &slice,
++		MsgId from,
++		MsgId till,
++		MsgId rootId) {
++	if (from > till) {
++		return slice;
++	}
++	EnsureDeletedLoaded();
++	const auto &all = CurrentState().saved;
++	const auto session = &history->session();
++	const auto i = all.find(session->uniqueId());
++	if (i == end(all)) {
++		return slice;
++	}
++	const auto peer = history->peer->id;
++	const auto j = i->second.find(peer);
++	if (j == end(i->second)) {
++		return slice;
++	}
++	const auto &messages = j->second;
++	auto k = messages.lower_bound(from);
++	if (k == end(messages) || k->first > till) {
++		return slice;
++	}
++	auto result = slice;
++	for (; k != end(messages) && k->first <= till; ++k) {
++		if (rootId && !DeletedInThread(history, k->second, rootId)) {
++			continue;
++		}
++		const auto exists = ranges::any_of(slice, [&](const MTPMessage &m) {
++			return (IdFromMessage(m) == k->first);
++		});
++		if (!exists) {
++			result.push_back(PrepareDeleted(session, peer, k->first, k->second));
++		}
++	}
++	// Slices go from the newest message to the oldest.
++	ranges::sort(result, ranges::greater(), [](const MTPMessage &m) {
++		return IdFromMessage(m);
++	});
++	return result;
++}
++
 +} // namespace DarGram
 diff --git a/Telegram/SourceFiles/dargram/dargram_settings.h b/Telegram/SourceFiles/dargram/dargram_settings.h
 new file mode 100644
-index 00000000..45f300fa
+index 00000000..f82dd461
 --- /dev/null
 +++ b/Telegram/SourceFiles/dargram/dargram_settings.h
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,124 @@
 +/*
 +This file is part of DarGram, a modification of Telegram Desktop.
 +
@@ -35585,6 +35988,7 @@ index 00000000..45f300fa
 +*/
 +#pragma once
 +
++class History;
 +class HistoryItem;
 +
 +namespace style {
@@ -35684,6 +36088,20 @@ index 00000000..45f300fa
 +	PeerId peerId,
 +	const QVector<MTPint> &ids);
 +[[nodiscard]] bool IsMessageDeleted(not_null<const HistoryItem*> item);
++
++// The user removed the message from the chat, it is not kept any more.
++void ForgetDeletedMessage(not_null<HistoryItem*> item);
++
++// Kept deleted messages are also written to tdata/dargram_deleted,
++// so after a restart they come back in place, text only.
++// Adds the saved ones with ids from..till to a slice from the server.
++// With rootId only the ones from that forum topic or comments thread.
++[[nodiscard]] QVector<MTPMessage> AddKeptDeleted(
++	not_null<History*> history,
++	const QVector<MTPMessage> &slice,
++	MsgId from,
++	MsgId till,
++	MsgId rootId = MsgId());
 +
 +} // namespace DarGram
 diff --git a/Telegram/SourceFiles/dargram/dargram_settings_box.cpp b/Telegram/SourceFiles/dargram/dargram_settings_box.cpp
@@ -36017,6 +36435,120 @@ index ca2ebb60..544e88af 100644
  }
  
  bool ChannelData::hasActiveVideoStream() const {
+diff --git a/Telegram/SourceFiles/data/data_replies_list.cpp b/Telegram/SourceFiles/data/data_replies_list.cpp
+index 4da4d103..b9841a85 100644
+--- a/Telegram/SourceFiles/data/data_replies_list.cpp
++++ b/Telegram/SourceFiles/data/data_replies_list.cpp
+@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "apiwrap.h"
+ #include "core/application.h"
++#include "dargram/dargram_settings.h"
+ #include "data/data_changes.h"
+ #include "data/data_channel.h"
+ #include "data/data_forum.h"
+@@ -583,7 +584,10 @@ void RepliesList::loadAround(MsgId id) {
+ 			}
+ 			_skippedBefore = std::nullopt;
+ 			_list.clear();
+-			if (processMessagesIsEmpty(result)) {
++			if (processMessagesIsEmpty(
++					result,
++					MsgId(),
++					id ? MsgId() : MsgId(ServerMaxMsgId - 1))) {
+ 				_fullCount = _skippedBefore = _skippedAfter = 0;
+ 			} else if (id) {
+ 				Assert(!_list.empty());
+@@ -636,7 +640,7 @@ void RepliesList::loadBefore() {
+ 				return;
+ 			} else if (_list.back() != last) {
+ 				loadBefore();
+-			} else if (processMessagesIsEmpty(result)) {
++			} else if (processMessagesIsEmpty(result, MsgId(), last - 1)) {
+ 				_skippedBefore = 0;
+ 				if (_skippedAfter == 0) {
+ 					_fullCount = _list.size();
+@@ -680,7 +684,7 @@ void RepliesList::loadAfter() {
+ 				return;
+ 			} else if (_list.front() != first) {
+ 				loadAfter();
+-			} else if (processMessagesIsEmpty(result)) {
++			} else if (processMessagesIsEmpty(result, first + 1, MsgId())) {
+ 				_skippedAfter = 0;
+ 				if (_skippedBefore == 0) {
+ 					_fullCount = _list.size();
+@@ -698,11 +702,14 @@ void RepliesList::loadAfter() {
+ 		send);
+ }
+ 
+-bool RepliesList::processMessagesIsEmpty(const MTPmessages_Messages &result) {
++bool RepliesList::processMessagesIsEmpty(
++		const MTPmessages_Messages &result,
++		MsgId keptFrom,
++		MsgId keptTill) {
+ 	const auto guard = gsl::finally([&] { _listChanges.fire({}); });
+ 
+ 	auto &owner = _history->owner();
+-	const auto list = result.match([&](
++	const auto serverList = result.match([&](
+ 			const MTPDmessages_messagesNotModified &) {
+ 		LOG(("API Error: received messages.messagesNotModified! "
+ 			"(HistoryWidget::messagesReceived)"));
+@@ -713,7 +720,7 @@ bool RepliesList::processMessagesIsEmpty(const MTPmessages_Messages &result) {
+ 		return data.vmessages().v;
+ 	});
+ 
+-	const auto fullCount = result.match([&](
++	const auto serverFullCount = result.match([&](
+ 			const MTPDmessages_messagesNotModified &) {
+ 		LOG(("API Error: received messages.messagesNotModified! "
+ 			"(HistoryWidget::messagesReceived)"));
+@@ -735,6 +742,27 @@ bool RepliesList::processMessagesIsEmpty(const MTPmessages_Messages &result) {
+ 		return data.vcount().v;
+ 	});
+ 
++	// DarGram: deleted messages kept on disk come back in their thread.
++	auto serverMin = MsgId();
++	auto serverMax = MsgId();
++	for (const auto &message : serverList) {
++		const auto id = IdFromMessage(message);
++		serverMin = serverMin ? std::min(serverMin, id) : id;
++		serverMax = std::max(serverMax, id);
++	}
++	const auto list = DarGram::AddKeptDeleted(
++		_history,
++		serverList,
++		(keptFrom ? keptFrom : serverMin ? serverMin : MsgId(1)),
++		(keptTill
++			? keptTill
++			: serverMax
++			? serverMax
++			: MsgId(ServerMaxMsgId - 1)),
++		_rootId);
++	const auto fullCount = serverFullCount
++		+ int(list.size() - serverList.size());
++
+ 	if (list.isEmpty()) {
+ 		return true;
+ 	}
+diff --git a/Telegram/SourceFiles/data/data_replies_list.h b/Telegram/SourceFiles/data/data_replies_list.h
+index d0f2d4c6..e361da0b 100644
+--- a/Telegram/SourceFiles/data/data_replies_list.h
++++ b/Telegram/SourceFiles/data/data_replies_list.h
+@@ -94,7 +94,12 @@ private:
+ 	void injectRootDivider(
+ 		not_null<HistoryItem*> root,
+ 		not_null<MessagesSlice*> slice);
+-	bool processMessagesIsEmpty(const MTPmessages_Messages &result);
++	// DarGram: deleted messages kept on disk with ids keptFrom..keptTill
++	// are added to the result, 0 means the edge of the result itself.
++	bool processMessagesIsEmpty(
++		const MTPmessages_Messages &result,
++		MsgId keptFrom = MsgId(),
++		MsgId keptTill = MsgId());
+ 	void loadAround(MsgId id);
+ 	void loadBefore();
+ 	void loadAfter();
 diff --git a/Telegram/SourceFiles/data/data_user.cpp b/Telegram/SourceFiles/data/data_user.cpp
 index 160fff40..db709462 100644
 --- a/Telegram/SourceFiles/data/data_user.cpp
@@ -36090,6 +36622,180 @@ index d4e37219..72abea88 100644
  		}, result);
  		return result;
  	};
+diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/history/history.cpp
+index ab4d60f4..d9828b44 100644
+--- a/Telegram/SourceFiles/history/history.cpp
++++ b/Telegram/SourceFiles/history/history.cpp
+@@ -17,6 +17,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "calls/calls_instance.h"
+ #include "core/application.h"
+ #include "core/ui_integration.h"
++#include "dargram/dargram_settings.h"
+ #include "data/business/data_shortcut_messages.h"
+ #include "data/components/credits.h"
+ #include "data/components/scheduled_messages.h"
+@@ -87,6 +88,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ namespace {
+ 
++[[nodiscard]] MsgId DarGramSliceMinId(const QVector<MTPMessage> &slice) {
++	auto result = MsgId();
++	for (const auto &message : slice) {
++		const auto id = IdFromMessage(message);
++		if (!result || id < result) {
++			result = id;
++		}
++	}
++	return result;
++}
++
++[[nodiscard]] MsgId DarGramSliceMaxId(const QVector<MTPMessage> &slice) {
++	auto result = MsgId();
++	for (const auto &message : slice) {
++		result = std::max(result, IdFromMessage(message));
++	}
++	return result;
++}
++
+ constexpr auto kNewBlockEachMessage = 50;
+ constexpr auto kSkipCloudDraftsFor = TimeId(2);
+ constexpr auto kCountUnreadMessagesLimit = 10000;
+@@ -720,6 +740,7 @@ void History::destroyMessage(not_null<HistoryItem*> item) {
+ 	Expects(item->isHistoryEntry() || !item->mainView());
+ 
+ 	const auto wasLastKeyboard = (item->id == lastKeyboardId);
++	DarGram::ForgetDeletedMessage(item);
+ 	if (item->isHistoryEntry()) {
+ 		// All this must be done for all items manually in History::clear()!
+ 		item->destroyHistoryEntry();
+@@ -1907,25 +1928,39 @@ void History::addEdgesToSharedMedia() {
+ 	}
+ }
+ 
+-void History::addOlderSlice(const QVector<MTPMessage> &slice) {
++void History::addOlderSlice(const QVector<MTPMessage> &serverSlice) {
++	// DarGram: deleted messages kept on disk come back in their place.
++	const auto oldest = minMsgId();
++	const auto slice = DarGram::AddKeptDeleted(
++		this,
++		serverSlice,
++		serverSlice.isEmpty() ? MsgId(1) : DarGramSliceMinId(serverSlice),
++		(oldest
++			? (oldest - 1)
++			: serverSlice.isEmpty()
++			? MsgId(ServerMaxMsgId - 1)
++			: DarGramSliceMaxId(serverSlice)));
+ 	if (slice.isEmpty()) {
+ 		_loadedAtTop = true;
+ 		checkLocalMessages();
+ 		return;
+ 	}
+-	if (const auto newest = maxMsgId()) {
++	if (const auto newest = maxMsgId(); newest && !serverSlice.isEmpty()) {
+ 		// WHY: a stale latest-page answer can arrive after older messages
+ 		// were loaded; prepending it would break the order of blocks.
+ 		const auto older = [&](const MTPMessage &message) {
+ 			return IdFromMessage(message) <= newest;
+ 		};
+-		if (ranges::none_of(slice, older)) {
++		if (ranges::none_of(serverSlice, older)) {
+ 			return;
+ 		}
+ 	}
+ 
+ 	if (const auto added = createItems(slice); !added.empty()) {
+ 		addCreatedOlderSlice(added);
++		if (serverSlice.isEmpty()) {
++			_loadedAtTop = true;
++		}
+ 	} else {
+ 		// If no items were added it means we've loaded everything old.
+ 		_loadedAtTop = true;
+@@ -1933,6 +1968,7 @@ void History::addOlderSlice(const QVector<MTPMessage> &slice) {
+ 	}
+ 	checkLocalMessages();
+ 	checkLastMessage();
++	addDarGramKeptNewest();
+ }
+ 
+ void History::addCreatedOlderSlice(
+@@ -1956,10 +1992,24 @@ void History::addCreatedOlderSlice(
+ 	addToSharedMedia(items);
+ }
+ 
+-void History::addNewerSlice(const QVector<MTPMessage> &slice) {
++void History::addNewerSlice(const QVector<MTPMessage> &serverSlice) {
+ 	bool wasLoadedAtBottom = loadedAtBottom();
+ 
+-	if (slice.isEmpty()) {
++	// DarGram: deleted messages kept on disk come back in their place.
++	const auto newest = maxMsgId();
++	const auto slice = (newest || !serverSlice.isEmpty())
++		? DarGram::AddKeptDeleted(
++			this,
++			serverSlice,
++			(newest
++				? (newest + 1)
++				: DarGramSliceMinId(serverSlice)),
++			(serverSlice.isEmpty()
++				? MsgId(ServerMaxMsgId - 1)
++				: DarGramSliceMaxId(serverSlice)))
++		: serverSlice;
++
++	if (serverSlice.isEmpty()) {
+ 		_loadedAtBottom = true;
+ 		if (!lastMessage()) {
+ 			setLastMessage(lastAvailableMessage());
+@@ -1988,6 +2038,26 @@ void History::addNewerSlice(const QVector<MTPMessage> &slice) {
+ 	checkLastMessage();
+ }
+ 
++void History::addDarGramKeptNewest() {
++	// Deleted messages newer than the last one from the server,
++	// when the history got loaded to the bottom by an older slice.
++	const auto newest = maxMsgId();
++	if (!newest || !loadedAtBottom() || isBuildingFrontBlock()) {
++		return;
++	}
++	const auto slice = DarGram::AddKeptDeleted(
++		this,
++		QVector<MTPMessage>(),
++		newest + 1,
++		MsgId(ServerMaxMsgId - 1));
++	if (const auto added = createItems(slice); !added.empty()) {
++		for (const auto &item : added) {
++			addItemToBlock(item);
++		}
++		addToSharedMedia(added);
++	}
++}
++
+ void History::checkLastMessage() {
+ 	if (const auto last = lastMessage()) {
+ 		if (!_loadedAtBottom && last->mainView()) {
+diff --git a/Telegram/SourceFiles/history/history.h b/Telegram/SourceFiles/history/history.h
+index 7d043d03..0273c532 100644
+--- a/Telegram/SourceFiles/history/history.h
++++ b/Telegram/SourceFiles/history/history.h
+@@ -200,8 +200,8 @@ public:
+ 	std::vector<not_null<HistoryItem*>> createItems(
+ 		const QVector<MTPMessage> &data);
+ 
+-	void addOlderSlice(const QVector<MTPMessage> &slice);
+-	void addNewerSlice(const QVector<MTPMessage> &slice);
++	void addOlderSlice(const QVector<MTPMessage> &serverSlice);
++	void addNewerSlice(const QVector<MTPMessage> &serverSlice);
+ 
+ 	void newItemAdded(not_null<HistoryItem*> item, NewAddType type);
+ 
+@@ -606,6 +606,7 @@ private:
+ 		return _buildingFrontBlock != nullptr;
+ 	}
+ 
++	void addDarGramKeptNewest();
+ 	void addCreatedOlderSlice(
+ 		const std::vector<not_null<HistoryItem*>> &items);
+ 
 diff --git a/Telegram/SourceFiles/history/history_inner_widget.cpp b/Telegram/SourceFiles/history/history_inner_widget.cpp
 index 41d2e2e1..688fcc1f 100644
 --- a/Telegram/SourceFiles/history/history_inner_widget.cpp
