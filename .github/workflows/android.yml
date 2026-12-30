@@ -9,6 +9,7 @@ on:
       - 'patches/version-android.patch'
       - '.github/workflows/android.yml'
       - '.github/scripts/dargram-version.sh'
+      - '.github/scripts/publish-release.sh'
   workflow_dispatch:
 
 concurrency:
@@ -307,7 +308,7 @@ jobs:
           path: dargram
           sparse-checkout: |
             VERSION
-            .github/scripts
+            .github
 
       - name: DarGram version.
         run: bash dargram/.github/scripts/dargram-version.sh dargram
@@ -336,38 +337,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          shopt -s nullglob
-          files=(release/*)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "Nothing was built, no release."
-            exit 1
-          fi
-          tag="v$DARGRAM_VERSION"
-          # GITHUB_TOKEN may not create a tag on a commit that changes a workflow file
-          # unless a branch points at it (HTTP 403). So when the branch has moved on, tag its
-          # head instead: a newer push that changes the Android build would have cancelled
-          # this run, so the head builds the same app.
-          target="$GITHUB_SHA"
-          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
-          if [ "$head" != "$GITHUB_SHA" ]; then
-            changed=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$head" --jq '.files[].filename' |
-              grep -E '^(VERSION|patches/(version-)?android\.patch|\.github/workflows/android\.yml|\.github/scripts/dargram-version\.sh)$' || true)
-            if [ -n "$changed" ]; then
-              echo "$GITHUB_REF_NAME has newer Android changes, its own run publishes the release."
-              exit 1
-            fi
-            echo "$GITHUB_REF_NAME moved on to $head without Android changes, tagging it."
-            target="$head"
-          fi
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            # The same version again (a re-run, or a change to the build only): replace the files.
-            # The tag stays on the commit it was made for. A change to the app raises VERSION.
-            echo "::notice::Release $tag already exists, replacing its files. Raise VERSION for a new release."
-            gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$tag" "${files[@]}" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$target" \
-              --title "DarGram $DARGRAM_VERSION" \
-              --notes "DarGram $DARGRAM_VERSION for Android, based on Telegram $UPSTREAM_VERSION. Build $GITHUB_RUN_NUMBER, commit $GITHUB_SHA."
-          fi
+          bash dargram/.github/scripts/publish-release.sh dargram \
+            '^(VERSION|patches/(version-)?android\.patch|\.github/workflows/android\.yml|\.github/scripts/(dargram-version|publish-release)\.sh)$' \
+            release/*

@@ -16,7 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  # To publish the GitHub release.
+  contents: write
   # To delete older compiler caches, so they do not push the library caches out of the 10 GB limit.
   actions: write
 
@@ -24,12 +25,15 @@ env:
   UPSTREAM_REPO: https://github.com/telegramdesktop/tdesktop.git
   # Telegram Desktop v7.5.3. DarGram's own version is in the VERSION file.
   UPSTREAM_COMMIT: 2ace1e894515be4cf8c9e9c69347346404effe42
+  UPSTREAM_VERSION: '7.5.3'
   CCACHE_VERSION: 4.14.4
   # ccache keeps the compiled objects of Telegram Desktop between runs. It checks every compile
   # itself (compiler, flags, sources, headers), so a stale cache can only cause a miss.
   # The cache key below only decides which saved cache is restored first.
   CCACHE_COMPILERCHECK: content
   CCACHE_MAXSIZE: 3G
+  # What this build depends on, the same as the paths above.
+  RELEASE_DEPENDS: '^(VERSION|patches/(version-)?desktop\.patch|\.github/workflows/desktop\.yml|\.github/scripts/[^/]*\.sh)$'
 
 jobs:
 
@@ -207,12 +211,25 @@ jobs:
           KEEP: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
         run: bash dargram/.github/scripts/ccache-delete-older.sh ccache-desktop-linux-
 
+      - name: Pack.
+        # tar keeps the executable bit, a plain artifact loses it.
+        run: |
+          archive="DarGram-$DARGRAM_VERSION-Linux-x64.tar.xz"
+          XZ_OPT=-T0 tar -cJf "$archive" -C artifact DarGram
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
         with:
           name: DarGram-${{ env.DARGRAM_VERSION }}-Linux-x64
-          path: artifact/DarGram
+          path: ${{ env.ARCHIVE }}
           if-no-files-found: error
+
+      # Every platform publishes itself, so a failed or slow one does not hold the others.
+      - name: Publish the release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash dargram/.github/scripts/publish-release.sh dargram "$RELEASE_DEPENDS" "$ARCHIVE"
 
   windows:
     name: Windows ${{ matrix.name }}
@@ -484,12 +501,26 @@ jobs:
           KEEP: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
         run: bash dargram/.github/scripts/ccache-delete-older.sh ccache-desktop-windows-${{ matrix.arch }}-
 
+      - name: Pack.
+        shell: pwsh
+        run: |
+          $archive = "DarGram-$env:DARGRAM_VERSION-Windows-${{ matrix.name }}.zip"
+          Compress-Archive artifact\DarGram.exe $archive
+          Add-Content $env:GITHUB_ENV "ARCHIVE=$archive"
+
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
         with:
           name: DarGram-${{ env.DARGRAM_VERSION }}-Windows-${{ matrix.name }}
-          path: artifact\DarGram.exe
+          path: ${{ env.ARCHIVE }}
           if-no-files-found: error
+
+      # Every platform publishes itself, so a failed or slow one does not hold the others.
+      - name: Publish the release.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash dargram/.github/scripts/publish-release.sh dargram "$RELEASE_DEPENDS" "$ARCHIVE"
 
   macos:
     name: macOS
@@ -529,9 +560,18 @@ jobs:
         run: |
           sudo chown -R `whoami`:admin /usr/local/share
 
-          brew update
-          brew upgrade || true
-          brew install automake libtool meson nasm ninja pkg-config
+          # No brew update or upgrade: Homebrew has no new bottles for Intel Macs, so they build
+          # LLVM, Rust and a hundred other packages from source and eat all the 6 hours.
+          # ninja and pkg-config are in the runner image. meson is not from Homebrew,
+          # because there it pulls Python, which would build from source too.
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew install automake libtool nasm
+          python3 -m venv "$RUNNER_TEMP/meson"
+          "$RUNNER_TEMP/meson/bin/pip" install meson
+          sudo ln -sf "$RUNNER_TEMP/meson/bin/meson" /usr/local/bin/meson
+          meson --version
+          ninja --version
+          pkg-config --version
 
           # Disable spotlight.
           sudo mdutil -a -i off
@@ -551,27 +591,34 @@ jobs:
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-libs-release-
 
       - name: Libraries.
+        id: build-libs
+        # Stops before the job does, so that what is built is saved and the next run goes on from there.
+        timeout-minutes: 330
         run: ./tdesktop/Telegram/build/prepare/mac.sh silent
 
       - name: Remove library build leftovers.
+        if: ${{ !cancelled() && steps.build-libs.outcome != 'skipped' }}
         # As in the upstream macOS workflow: keeps what the Telegram build and the next prepare run need.
         run: bash tdesktop/Telegram/build/libraries_prune.sh Libraries local -name '*.a' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -perm +111
 
       - name: Save the libraries cache.
-        if: steps.libs.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.build-libs.outcome != 'skipped' && steps.libs.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
             Libraries
             ThirdParty
-          key: ${{ steps.libs.outputs.cache-primary-key }}
+          key: ${{ steps.libs.outputs.cache-primary-key }}${{ steps.build-libs.outcome != 'success' && format('-partial-{0}', github.run_id) || '' }}
 
       - name: Install ccache.
         # After the libraries, so that none of their builds picks it up.
         run: |
-          brew install ccache
-          ccache --version | head -1 || true
+          name="ccache-$CCACHE_VERSION-darwin"
+          curl -fsSL --retry 5 "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/$name.tar.gz" |
+            tar xz -C "$RUNNER_TEMP"
+          sudo ln -sf "$RUNNER_TEMP/$name/ccache" /usr/local/bin/ccache
+          ccache --version | head -1
 
           # The Xcode generator does not use CMake's compiler launcher: Xcode runs these
           # wrappers instead of clang and clang++ (CC, CXX), and links with the real ones (LD, LDPLUSPLUS).
@@ -618,6 +665,8 @@ jobs:
 
       - name: Build.
         id: build
+        # Also stops before the job does, so that what is compiled is saved.
+        timeout-minutes: 320
         run: |
           ccache --zero-stats
 
@@ -664,11 +713,19 @@ jobs:
         run: |
           cd tdesktop/out/Release
           mv Telegram.app DarGram.app
-          ditto -c -k --sequesterRsrc --keepParent DarGram.app "$GITHUB_WORKSPACE/DarGram-$DARGRAM_VERSION-macOS.zip"
+          archive="DarGram-$DARGRAM_VERSION-macOS.zip"
+          ditto -c -k --sequesterRsrc --keepParent DarGram.app "$GITHUB_WORKSPACE/$archive"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
         with:
           name: DarGram-${{ env.DARGRAM_VERSION }}-macOS
-          path: DarGram-${{ env.DARGRAM_VERSION }}-macOS.zip
+          path: ${{ env.ARCHIVE }}
           if-no-files-found: error
+
+      # Every platform publishes itself, so a failed or slow one does not hold the others.
+      - name: Publish the release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash dargram/.github/scripts/publish-release.sh dargram "$RELEASE_DEPENDS" "$ARCHIVE"

@@ -29546,10 +29546,10 @@ index 00000000..828a7fbb
 +} // namespace DarGram
 diff --git a/Telegram/SourceFiles/dargram/dargram_automation.cpp b/Telegram/SourceFiles/dargram/dargram_automation.cpp
 new file mode 100644
-index 00000000..5512197d
+index 00000000..588c0768
 --- /dev/null
 +++ b/Telegram/SourceFiles/dargram/dargram_automation.cpp
-@@ -0,0 +1,2650 @@
+@@ -0,0 +1,2840 @@
 +/*
 +This file is part of DarGram, a modification of Telegram Desktop.
 +
@@ -29576,6 +29576,7 @@ index 00000000..5512197d
 +#include "data/data_media_types.h"
 +#include "data/data_message_reaction_id.h"
 +#include "data/data_peer_values.h"
++#include "data/data_premium_limits.h"
 +#include "data/data_session.h"
 +#include "data/data_user.h"
 +#include "data/notify/data_notify_settings.h"
@@ -29592,16 +29593,22 @@ index 00000000..5512197d
 +#include "mtproto/facade.h"
 +#include "mtproto/mtp_instance.h"
 +#include "settings.h"
++#include "storage/localimageloader.h"
++#include "storage/storage_media_prepare.h"
 +#include "ui/basic_click_handlers.h"
++#include "ui/chat/attach/attach_prepare.h"
 +#include "window/notifications_manager.h"
 +#include "window/window_controller.h"
 +#include "window/window_session_controller.h"
++#include "styles/style_boxes.h"
 +
 +#include <QtCore/QDir>
 +#include <QtCore/QFile>
++#include <QtCore/QFileInfo>
 +#include <QtCore/QJsonArray>
 +#include <QtCore/QJsonDocument>
 +#include <QtCore/QJsonObject>
++#include <QtCore/QMimeDatabase>
 +#include <QtCore/QRegularExpression>
 +#include <QtGui/QClipboard>
 +#include <QtGui/QGuiApplication>
@@ -29621,6 +29628,7 @@ index 00000000..5512197d
 +constexpr auto kSliceMs = crl::time(6);
 +constexpr auto kYieldMs = crl::time(16);
 +constexpr auto kMaxDownload = 1024 * 1024;
++constexpr auto kMaxFileDownload = 50 * 1024 * 1024;
 +constexpr auto kPi = 3.14159265358979323846;
 +
 +using Value = std::variant<QString, double, bool>;
@@ -30359,14 +30367,31 @@ index 00000000..5512197d
 +}
 +
 +[[nodiscard]] std::optional<Setting> SettingByKey(const QString &key) {
-+	if (key == u"keep_deleted"_q) {
-+		return Setting::KeepDeleted;
-+	} else if (key == u"forward_no_author"_q) {
-+		return Setting::ForwardNoAuthor;
-+	} else if (key == u"hide_stories"_q) {
-+		return Setting::HideStories;
-+	} else if (key == u"hide_premium"_q) {
-+		return Setting::HidePremium;
++	static const auto map = base::flat_map<QString, Setting>{
++		{ u"keep_deleted"_q, Setting::KeepDeleted },
++		{ u"forward_no_author"_q, Setting::ForwardNoAuthor },
++		{ u"hide_stories"_q, Setting::HideStories },
++		{ u"hide_premium"_q, Setting::HidePremium },
++		{ u"hide_folder_tabs"_q, Setting::HideFolderTabs },
++		{ u"show_ids"_q, Setting::ShowIds },
++		{ u"confirm_sticker"_q, Setting::ConfirmSticker },
++		{ u"confirm_gif"_q, Setting::ConfirmGif },
++		{ u"confirm_voice"_q, Setting::ConfirmVoice },
++		{ u"confirm_call"_q, Setting::ConfirmCall },
++		{ u"word_filter"_q, Setting::WordFilter },
++		{ u"compact_mode"_q, Setting::CompactMode },
++	};
++	const auto i = map.find(key);
++	return (i != end(map)) ? i->second : std::optional<Setting>();
++}
++
++[[nodiscard]] std::optional<DarGram::Value> NumberByKey(const QString &key) {
++	if (key == u"font_size"_q) {
++		return DarGram::Value::FontSize;
++	} else if (key == u"bubble_width"_q) {
++		return DarGram::Value::BubbleWidth;
++	} else if (key == u"avatar_rounding"_q) {
++		return DarGram::Value::AvatarRounding;
 +	}
 +	return std::nullopt;
 +}
@@ -30775,6 +30800,9 @@ index 00000000..5512197d
 +	} else if (type == u"sys_setting_get"_q) {
 +		const auto setting = SettingByKey(b->literal(u"S"_q));
 +		return setting && Get(*setting);
++	} else if (type == u"sys_value_get"_q) {
++		const auto number = NumberByKey(b->literal(u"S"_q));
++		return number ? Value(double(GetValue(*number))) : WordFilterList();
 +	} else if (type == u"sys_clipboard"_q) {
 +		return QGuiApplication::clipboard()->text();
 +	} else if (type == u"sys_platform"_q) {
@@ -30837,18 +30865,22 @@ index 00000000..5512197d
 +	return true;
 +}
 +
-+void RememberSent(PeerId peer, const QString &text) {
++[[nodiscard]] QString SentKey(PeerId peer, const QString &text, bool media) {
++	return QString::number(peer.value) + (media ? '+' : ':') + text;
++}
++
++void RememberSent(PeerId peer, const QString &text, bool media) {
 +	auto &sent = S().recentSent;
 +	const auto now = crl::now();
-+	sent.emplace_back(QString::number(peer.value) + ':' + text, now);
++	sent.emplace_back(SentKey(peer, text, media), now);
 +	while (!sent.empty() && now - sent.front().second > 15000) {
 +		sent.erase(sent.begin());
 +	}
 +}
 +
-+[[nodiscard]] bool ConsumeSent(PeerId peer, const QString &text) {
++[[nodiscard]] bool ConsumeSent(PeerId peer, const QString &text, bool media) {
 +	auto &sent = S().recentSent;
-+	const auto key = QString::number(peer.value) + ':' + text;
++	const auto key = SentKey(peer, text, media);
 +	const auto now = crl::now();
 +	for (auto i = sent.begin(); i != sent.end(); ++i) {
 +		if (i->first == key && now - i->second < 15000) {
@@ -30884,7 +30916,7 @@ index 00000000..5512197d
 +	auto message = Api::MessageToSend(action);
 +	message.textWithTags = TextWithTags{ text };
 +	if (!schedule) {
-+		RememberSent(peer->id, text);
++		RememberSent(peer->id, text, false);
 +	}
 +	peer->session().api().sendMessage(std::move(message));
 +}
@@ -30913,7 +30945,16 @@ index 00000000..5512197d
 +	}).send();
 +}
 +
-+void Download(not_null<Run*> run, const QString &url, const QString &variable) {
++// Pauses the script until the reply comes, then passes the data to done.
++// The data is a bit longer than the limit if the reply was cut.
++// Sends a POST request if there is a body, a GET request otherwise.
++void Load(
++		not_null<Run*> run,
++		const QString &url,
++		int limit,
++		Fn<void(not_null<Run*>, const QByteArray&)> done,
++		const QByteArray &body = QByteArray(),
++		const QString &contentType = QString()) {
 +	auto &state = S();
 +	if (!state.network) {
 +		state.network = std::make_unique<QNetworkAccessManager>();
@@ -30922,20 +30963,27 @@ index 00000000..5512197d
 +	const auto generation = ++run->generation;
 +	auto request = QNetworkRequest(QUrl(url));
 +	request.setTransferTimeout(15000);
-+	const auto reply = state.network->get(request);
++	if (!contentType.isEmpty()) {
++		request.setHeader(QNetworkRequest::ContentTypeHeader, contentType);
++	}
++	const auto reply = contentType.isEmpty()
++		? state.network->get(request)
++		: state.network->post(request, body);
 +	const auto weak = base::make_weak(run.get());
 +	const auto data = std::make_shared<QByteArray>();
 +	QObject::connect(reply, &QNetworkReply::readyRead, [=] {
 +		data->append(reply->readAll());
-+		if (data->size() > kMaxDownload) {
++		if (data->size() > limit) {
 +			reply->abort();
 +		}
 +	});
 +	QObject::connect(reply, &QNetworkReply::finished, [=] {
 +		reply->deleteLater();
 +		const auto failed = (reply->error() != QNetworkReply::NoError)
-+			&& (data->size() <= kMaxDownload);
-+		if (!failed) {
++			&& (data->size() <= limit);
++		if (failed) {
++			data->clear();
++		} else {
 +			data->append(reply->readAll());
 +		}
 +		const auto strong = weak.get();
@@ -30947,10 +30995,119 @@ index 00000000..5512197d
 +				"Could not load ",
 +				"Не удалось загрузить ") + url);
 +		}
-+		S().variables[variable] = failed
-+			? QString()
-+			: QString::fromUtf8(data->left(kMaxDownload));
++		done(strong, *data);
 +		ContinueRun(strong);
++	});
++}
++
++[[nodiscard]] QString ContentType(const QString &type) {
++	return ((type == u"json"_q)
++		? u"application/json"_q
++		: (type == u"form"_q)
++		? u"application/x-www-form-urlencoded"_q
++		: u"text/plain"_q) + u"; charset=utf-8"_q;
++}
++
++[[nodiscard]] bool IsWebLink(const QString &text) {
++	return text.startsWith(u"http://"_q, Qt::CaseInsensitive)
++		|| text.startsWith(u"https://"_q, Qt::CaseInsensitive);
++}
++
++// A script must not send DarGram's own data, like the account keys.
++[[nodiscard]] bool IsInternalFile(const QFileInfo &info) {
++	const auto data = QFileInfo(cWorkingDir() + u"tdata"_q);
++	return info.canonicalFilePath().startsWith(
++		data.canonicalFilePath() + '/',
++		Qt::CaseInsensitive);
++}
++
++void SendPrepared(
++		not_null<PeerData*> peer,
++		Ui::PreparedFile &&file,
++		const QString &caption,
++		bool photo) {
++	Storage::PrepareDetails(
++		file,
++		st::sendMediaPreviewSize,
++		PhotoSideLimit());
++	const auto type = (photo && file.type == Ui::PreparedFile::Type::Photo)
++		? SendMediaType::Photo
++		: SendMediaType::File;
++	file.caption = TextWithTags{ caption };
++	auto list = Ui::PreparedList();
++	list.files.push_back(std::move(file));
++	auto action = Api::SendAction(peer->owner().history(peer));
++	action.clearDraft = false;
++	RememberSent(peer->id, caption, true);
++	peer->session().api().sendFiles(std::move(list), type, nullptr, action);
++}
++
++void SendFile(
++		not_null<Run*> run,
++		PeerData *peer,
++		const QString &source,
++		const QString &caption,
++		bool photo) {
++	const auto script = run->script.get();
++	if (!peer) {
++		WriteLog(script, Tr("Chat not found", "Чат не найден"));
++		return;
++	}
++	const auto limit = Data::PremiumLimits(
++		&peer->session()).captionLengthCurrent();
++	if (int(CodePoints(caption).size()) > limit) {
++		WriteLog(script, Tr(
++			"The caption is too long, the limit is ",
++			"Слишком длинная подпись, предел ") + QString::number(limit));
++		return;
++	} else if (source.isEmpty() || !CheckSendLimit(run)) {
++		return;
++	}
++	const auto error = [=](not_null<Run*> run) {
++		WriteLog(run->script.get(), Tr(
++			"Could not open the file ",
++			"Не удалось открыть файл ") + source);
++	};
++	if (!IsWebLink(source)) {
++		const auto path = source.startsWith(u"file://"_q)
++			? QUrl(source).toLocalFile()
++			: source;
++		const auto info = QFileInfo(path);
++		if (!info.isFile()
++			|| !info.isReadable()
++			|| !info.size()
++			|| IsInternalFile(info)) {
++			error(run);
++			return;
++		}
++		auto file = Ui::PreparedFile(path);
++		file.size = info.size();
++		SendPrepared(peer, std::move(file), caption, photo);
++		return;
++	}
++	const auto weak = base::make_weak(&peer->session());
++	Load(run, source, kMaxFileDownload, [=](
++			not_null<Run*> run,
++			const QByteArray &data) {
++		if (!weak || data.isEmpty()) {
++			return;
++		} else if (data.size() > kMaxFileDownload) {
++			error(run);
++			return;
++		}
++		auto file = Ui::PreparedFile(QString());
++		file.content = data;
++		file.size = data.size();
++		file.displayName = QUrl(source).fileName();
++		if (file.displayName.isEmpty()) {
++			file.displayName = u"file"_q;
++		}
++		const auto suffix = QMimeDatabase().mimeTypeForData(
++			data).preferredSuffix();
++		if (!file.displayName.contains('.') && !suffix.isEmpty()) {
++			file.displayName += '.' + suffix;
++		}
++		SendPrepared(peer, std::move(file), caption, photo);
 +	});
 +}
 +
@@ -31192,6 +31349,13 @@ index 00000000..5512197d
 +			schedule = base::unixtime::now() + TimeId(minutes * 60.);
 +		}
 +		Send(run, peer, value, nullptr, type == u"act_send_silent"_q, schedule);
++	} else if (type == u"act_send_file"_q) {
++		SendFile(
++			run,
++			chat(),
++			text("FILE").trimmed(),
++			text("TEXT"),
++			b->literal(u"KIND"_q) == u"photo"_q);
 +	} else if (type == u"act_reply"_q) {
 +		if (const auto item = ActionMessage(run)) {
 +			Send(run, item->history()->peer, text("TEXT"), item, false, 0);
@@ -31349,6 +31513,21 @@ index 00000000..5512197d
 +		if (const auto setting = SettingByKey(b->literal(u"S"_q))) {
 +			Set(*setting, b->literal(u"ACT"_q) == u"on"_q);
 +		}
++	} else if (type == u"sys_value"_q) {
++		const auto value = text("VALUE");
++		const auto number = NumberByKey(b->literal(u"S"_q));
++		if (!number) {
++			SetWordFilterList(value);
++		} else if (IsNumber(value)) {
++			SetValue(*number, int(std::clamp(
++				std::round(Num(value)),
++				double(ValueMin(*number)),
++				double(ValueMax(*number)))));
++		} else {
++			WriteLog(script, Tr(
++				"A number is needed: ",
++				"Нужно число: ") + value);
++		}
 +	} else if (type == u"sys_url"_q) {
 +		const auto url = text("URL").trimmed();
 +		if (!url.isEmpty()) {
@@ -31356,8 +31535,16 @@ index 00000000..5512197d
 +		}
 +	} else if (type == u"sys_copy"_q) {
 +		QGuiApplication::clipboard()->setText(text("TEXT"));
-+	} else if (type == u"sys_http"_q) {
-+		Download(run, text("URL").trimmed(), name("VAR"));
++	} else if (type == u"sys_http"_q || type == u"sys_http_post"_q) {
++		const auto post = (type == u"sys_http_post"_q);
++		const auto variable = name("VAR");
++		Load(run, text("URL").trimmed(), kMaxDownload, [=](
++				not_null<Run*>,
++				const QByteArray &data) {
++			S().variables[variable] = QString::fromUtf8(
++				data.left(kMaxDownload));
++		}, post ? text("BODY").toUtf8() : QByteArray(),
++			post ? ContentType(b->literal(u"TYPE"_q)) : QString());
 +	} else {
 +		WriteLog(script, Tr("Unknown block: ", "Неизвестный блок: ") + type);
 +	}
@@ -31636,7 +31823,10 @@ index 00000000..5512197d
 +	}
 +	const auto context = MessageContext(item);
 +	if (item->out()) {
-+		if (ConsumeSent(context.chatPeer, context.text)) {
++		if (ConsumeSent(
++				context.chatPeer,
++				context.text,
++				!context.media.isEmpty())) {
 +			return;
 +		}
 +		Fire(u"ev_outgoing"_q, context, QString());
@@ -32325,10 +32515,10 @@ index 00000000..ff5cad10
 +} // namespace DarGram::Automation
 diff --git a/Telegram/SourceFiles/dargram/dargram_automation_blocks.cpp b/Telegram/SourceFiles/dargram/dargram_automation_blocks.cpp
 new file mode 100644
-index 00000000..147374df
+index 00000000..e40481d9
 --- /dev/null
 +++ b/Telegram/SourceFiles/dargram/dargram_automation_blocks.cpp
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,205 @@
 +/*
 +This file is part of DarGram, a modification of Telegram Desktop.
 +
@@ -32480,6 +32670,7 @@ index 00000000..147374df
 +		{ "act_send", 8, Shape::Stack, "отправить {TEXT} в чат {CHAT}", "send {TEXT} to chat {CHAT}", "", "", { { "TEXT", 't', "" }, { "CHAT", 't', "" } } },
 +		{ "act_send_silent", 8, Shape::Stack, "отправить без звука {TEXT} в чат {CHAT}", "send silently {TEXT} to chat {CHAT}", "", "", { { "TEXT", 't', "" }, { "CHAT", 't', "" } } },
 +		{ "act_schedule", 8, Shape::Stack, "отправить {TEXT} в чат {CHAT} через {N} минут", "send {TEXT} to chat {CHAT} in {N} minutes", "", "", { { "TEXT", 't', "" }, { "CHAT", 't', "" }, { "N", 'n', "60" } } },
++		{ "act_send_file", 8, Shape::Stack, "отправить {KIND} {FILE} в чат {CHAT} с подписью {TEXT}", "send {KIND} {FILE} to chat {CHAT} with caption {TEXT}", "", "", { { "KIND", 'm', "photo", { { "photo", "фото", "photo" }, { "file", "файл", "file" } } }, { "FILE", 't', "" }, { "CHAT", 't', "" }, { "TEXT", 't', "" } } },
 +		{ "act_reply", 8, Shape::Stack, "ответить {TEXT}", "reply {TEXT}", "", "", { { "TEXT", 't', "" } } },
 +		{ "act_forward", 8, Shape::Stack, "переслать сообщение в чат {CHAT}", "forward message to chat {CHAT}", "", "", { { "CHAT", 't', "" } } },
 +		{ "act_edit", 8, Shape::Stack, "изменить текст сообщения на {TEXT}", "edit message text to {TEXT}", "", "", { { "TEXT", 't', "" } } },
@@ -32516,12 +32707,15 @@ index 00000000..147374df
 +		{ "tm_format", 12, Shape::Rep, "время {T} в виде {FMT}", "time {T} as {FMT}", "", "", { { "T", 'n', "" }, { "FMT", 't', "dd.MM.yyyy HH:mm" } } },
 +		{ "tm_timer", 12, Shape::Rep, "секунд с начала скрипта", "seconds since script start", "", "", {  } },
 +		{ "tm_days", 12, Shape::Rep, "дней до {D}.{MO}", "days until {D}.{MO}", "", "", { { "D", 'n', "1" }, { "MO", 'n', "1" } } },
-+		{ "sys_setting", 13, Shape::Stack, "{ACT} настройку {S}", "{ACT} setting {S}", "", "", { { "ACT", 'm', "on", { { "on", "включить", "enable" }, { "off", "выключить", "disable" } } }, { "S", 'm', "keep_deleted", { { "keep_deleted", "сохранять удалённые", "keep deleted" }, { "forward_no_author", "пересылать без автора", "forward without author" }, { "hide_stories", "скрывать истории", "hide stories" }, { "hide_premium", "скрывать Premium", "hide Premium" } } } } },
-+		{ "sys_setting_get", 13, Shape::Bool, "настройка {S} включена?", "setting {S} is on?", "", "", { { "S", 'm', "keep_deleted", { { "keep_deleted", "сохранять удалённые", "keep deleted" }, { "forward_no_author", "пересылать без автора", "forward without author" }, { "hide_stories", "скрывать истории", "hide stories" }, { "hide_premium", "скрывать Premium", "hide Premium" } } } } },
++		{ "sys_setting", 13, Shape::Stack, "{ACT} настройку {S}", "{ACT} setting {S}", "", "", { { "ACT", 'm', "on", { { "on", "включить", "enable" }, { "off", "выключить", "disable" } } }, { "S", 'm', "keep_deleted", { { "keep_deleted", "сохранять удалённые", "keep deleted" }, { "forward_no_author", "пересылать без автора", "forward without author" }, { "hide_stories", "скрывать истории", "hide stories" }, { "hide_premium", "скрывать Premium", "hide Premium" }, { "hide_folder_tabs", "скрывать вкладки папок", "hide folder tabs" }, { "show_ids", "показывать ID", "show IDs" }, { "confirm_sticker", "спрашивать перед стикером", "confirm stickers" }, { "confirm_gif", "спрашивать перед GIF", "confirm GIFs" }, { "confirm_voice", "спрашивать перед голосовым", "confirm voice messages" }, { "confirm_call", "спрашивать перед звонком", "confirm calls" }, { "word_filter", "фильтр слов", "word filter" }, { "compact_mode", "компактный режим", "compact mode" } } } } },
++		{ "sys_setting_get", 13, Shape::Bool, "настройка {S} включена?", "setting {S} is on?", "", "", { { "S", 'm', "keep_deleted", { { "keep_deleted", "сохранять удалённые", "keep deleted" }, { "forward_no_author", "пересылать без автора", "forward without author" }, { "hide_stories", "скрывать истории", "hide stories" }, { "hide_premium", "скрывать Premium", "hide Premium" }, { "hide_folder_tabs", "скрывать вкладки папок", "hide folder tabs" }, { "show_ids", "показывать ID", "show IDs" }, { "confirm_sticker", "спрашивать перед стикером", "confirm stickers" }, { "confirm_gif", "спрашивать перед GIF", "confirm GIFs" }, { "confirm_voice", "спрашивать перед голосовым", "confirm voice messages" }, { "confirm_call", "спрашивать перед звонком", "confirm calls" }, { "word_filter", "фильтр слов", "word filter" }, { "compact_mode", "компактный режим", "compact mode" } } } } },
++		{ "sys_value", 13, Shape::Stack, "настройке {S} задать значение {VALUE}", "set setting {S} to {VALUE}", "", "", { { "S", 'm', "font_size", { { "font_size", "размер шрифта, %", "font size, %" }, { "bubble_width", "ширина пузырей, %", "bubble width, %" }, { "avatar_rounding", "скругление аватарок, %", "avatar rounding, %" }, { "word_filter_list", "слова для фильтра", "filter words" } } }, { "VALUE", 't', "100" } } },
++		{ "sys_value_get", 13, Shape::Rep, "значение настройки {S}", "value of setting {S}", "", "", { { "S", 'm', "font_size", { { "font_size", "размер шрифта, %", "font size, %" }, { "bubble_width", "ширина пузырей, %", "bubble width, %" }, { "avatar_rounding", "скругление аватарок, %", "avatar rounding, %" }, { "word_filter_list", "слова для фильтра", "filter words" } } } } },
 +		{ "sys_url", 13, Shape::Stack, "открыть ссылку {URL}", "open link {URL}", "", "", { { "URL", 't', "https://" } } },
 +		{ "sys_copy", 13, Shape::Stack, "скопировать {TEXT}", "copy {TEXT}", "", "", { { "TEXT", 't', "" } } },
 +		{ "sys_clipboard", 13, Shape::Rep, "текст из буфера обмена", "clipboard text", "", "", {  } },
 +		{ "sys_http", 13, Shape::Stack, "загрузить {URL} в {VAR}", "download {URL} into {VAR}", "", "", { { "URL", 't', "https://" }, { "VAR", 'v', "x" } } },
++		{ "sys_http_post", 13, Shape::Stack, "отправить POST {BODY} как {TYPE} на {URL}, ответ в {VAR}", "POST {BODY} as {TYPE} to {URL}, reply into {VAR}", "", "", { { "BODY", 't', "" }, { "TYPE", 'm', "json", { { "json", "JSON", "JSON" }, { "form", "форму", "form" }, { "text", "текст", "text" } } }, { "URL", 't', "https://" }, { "VAR", 'v', "x" } } },
 +		{ "sys_platform", 13, Shape::Rep, "платформа", "platform", "", "", {  } },
 +		{ "sys_connected", 13, Shape::Bool, "подключено к Telegram?", "connected to Telegram?", "", "", {  } },
 +		{ "sys_foreground", 13, Shape::Bool, "DarGram на экране?", "DarGram is on screen?", "", "", {  } },
@@ -32612,10 +32806,10 @@ index 00000000..787008a3
 +} // namespace DarGram::Automation
 diff --git a/Telegram/SourceFiles/dargram/dargram_automation_box.cpp b/Telegram/SourceFiles/dargram/dargram_automation_box.cpp
 new file mode 100644
-index 00000000..a056446e
+index 00000000..c0b033ef
 --- /dev/null
 +++ b/Telegram/SourceFiles/dargram/dargram_automation_box.cpp
-@@ -0,0 +1,2385 @@
+@@ -0,0 +1,2421 @@
 +/*
 +This file is part of DarGram, a modification of Telegram Desktop.
 +
@@ -32627,6 +32821,7 @@ index 00000000..a056446e
 +#include "base/weak_qptr.h"
 +#include "boxes/peer_list_box.h"
 +#include "boxes/peer_list_controllers.h"
++#include "core/file_utilities.h"
 +#include "dargram/dargram_automation.h"
 +#include "data/data_peer.h"
 +#include "data/data_thread.h"
@@ -32698,6 +32893,12 @@ index 00000000..a056446e
 +		&& (!qstrcmp(input->name, "CHAT") || !qstrcmp(input->name, "USER"));
 +}
 +
++[[nodiscard]] bool IsFileInput(const InputDef *input) {
++	return input
++		&& (input->type == 't')
++		&& !qstrcmp(input->name, "FILE");
++}
++
 +[[nodiscard]] QString InputTitle(const InputDef *input) {
 +	switch (input->type) {
 +	case 'n': return Tr("Number", "Число");
@@ -32708,6 +32909,8 @@ index 00000000..a056446e
 +		return !qstrcmp(input->name, "USER")
 +			? Tr("Person", "Человек")
 +			: Tr("Chat", "Чат");
++	} else if (IsFileInput(input)) {
++		return Tr("File", "Файл");
 +	}
 +	return Tr("Text", "Текст");
 +}
@@ -33134,6 +33337,11 @@ index 00000000..a056446e
 +		const auto title = ChatTitle(value);
 +		if (!title.isEmpty()) {
 +			result = title;
++		}
++	} else if (IsFileInput(input)) {
++		const auto name = value.mid(value.lastIndexOf('/') + 1);
++		if (!name.isEmpty()) {
++			result = name;
 +		}
 +	}
 +	result.replace(QChar('\n'), QChar(' '));
@@ -33933,6 +34141,7 @@ index 00000000..a056446e
 +	void editInput(Block *owner, const InputDef *input);
 +	void editText(Block *owner, const InputDef *input, const QString &value);
 +	void chooseChat(Block *owner, const QString &name);
++	void chooseFile(Block *owner, const QString &name);
 +	void setLiteral(Block *owner, const QString &name, const QString &value);
 +	[[nodiscard]] std::vector<QString> knownNames(char type) const;
 +
@@ -34536,7 +34745,8 @@ index 00000000..a056446e
 +	const auto name = QString::fromUtf8(input->name);
 +	const auto type = input->type;
 +	const auto chat = IsChatInput(input);
-+	const auto multiline = (type == 't') && !chat;
++	const auto file = IsFileInput(input);
++	const auto multiline = (type == 't') && !chat && !file;
 +	const auto save = crl::guard(this, [=](QString text) {
 +		if (type != 't' || chat) {
 +			text = text.trimmed();
@@ -34544,7 +34754,11 @@ index 00000000..a056446e
 +		setLiteral(owner, name, text);
 +	});
 +	const auto choose = crl::guard(this, [=] {
-+		chooseChat(owner, name);
++		if (file) {
++			chooseFile(owner, name);
++		} else {
++			chooseChat(owner, name);
++		}
 +	});
 +	_show->showBox(Box([=](not_null<Ui::GenericBox*> box) {
 +		box->setTitle(rpl::single(InputTitle(input)));
@@ -34556,6 +34770,8 @@ index 00000000..a056446e
 +				: Ui::InputField::Mode::SingleLine),
 +			rpl::single(chat
 +				? Tr("@username, me or chat id", "@имя, me или id чата")
++				: file
++				? Tr("Link or file path", "Ссылка или путь к файлу")
 +				: QString()),
 +			value));
 +		box->setFocusCallback([=] { field->setFocusFast(); });
@@ -34578,12 +34794,26 @@ index 00000000..a056446e
 +		box->addButton(rpl::single(Tr("Cancel", "Отмена")), [=] {
 +			box->closeBox();
 +		});
-+		if (chat) {
++		if (chat || file) {
 +			box->addLeftButton(
-+				rpl::single(Tr("Choose chat", "Выбрать чат")),
++				rpl::single(file
++					? Tr("Choose file", "Выбрать файл")
++					: Tr("Choose chat", "Выбрать чат")),
 +				[=] { box->closeBox(); choose(); });
 +		}
 +	}));
++}
++
++void Editor::chooseFile(Block *owner, const QString &name) {
++	FileDialog::GetOpenPath(
++		this,
++		Tr("Choose file", "Выбрать файл"),
++		FileDialog::AllFilesFilter(),
++		crl::guard(this, [=](FileDialog::OpenResult &&result) {
++			if (!result.paths.isEmpty()) {
++				setLiteral(owner, name, result.paths.front());
++			}
++		}));
 +}
 +
 +void Editor::chooseChat(Block *owner, const QString &name) {
@@ -36106,7 +36336,7 @@ index 00000000..f82dd461
 +} // namespace DarGram
 diff --git a/Telegram/SourceFiles/dargram/dargram_settings_box.cpp b/Telegram/SourceFiles/dargram/dargram_settings_box.cpp
 new file mode 100644
-index 00000000..efd56007
+index 00000000..120ee583
 --- /dev/null
 +++ b/Telegram/SourceFiles/dargram/dargram_settings_box.cpp
 @@ -0,0 +1,253 @@
@@ -36244,12 +36474,12 @@ index 00000000..efd56007
 +	Ui::AddSkip(container);
 +	Ui::AddDividerText(container, Text(
 +		"Deleted messages stay in the chat with a \"deleted\" mark "
-+		"next to the time until the app is restarted. Forwarded messages "
++		"next to the time, after a restart too. Forwarded messages "
 +		"are sent without \"Forwarded from\", you can change it "
 +		"before sending. With IDs on, the profile shows the user or chat "
 +		"ID and the message menu has \"Copy message ID\".",
 +		"Удалённые сообщения остаются в чате с пометкой «удалено» у "
-+		"времени до перезапуска приложения. Пересланные сообщения "
++		"времени, в том числе после перезапуска. Пересланные сообщения "
 +		"отправляются без «Переслано от», перед отправкой это можно "
 +		"изменить. С ID в профиле виден ID пользователя или чата, а в "
 +		"меню сообщения есть «Копировать ID сообщения»."));

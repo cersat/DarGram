@@ -36,6 +36,21 @@ YESNO_SETTINGS = [
 	("forward_no_author", "пересылать без автора", "forward without author"),
 	("hide_stories", "скрывать истории", "hide stories"),
 	("hide_premium", "скрывать Premium", "hide Premium"),
+	("hide_folder_tabs", "скрывать вкладки папок", "hide folder tabs"),
+	("show_ids", "показывать ID", "show IDs"),
+	("confirm_sticker", "спрашивать перед стикером", "confirm stickers"),
+	("confirm_gif", "спрашивать перед GIF", "confirm GIFs"),
+	("confirm_voice", "спрашивать перед голосовым", "confirm voice messages"),
+	("confirm_call", "спрашивать перед звонком", "confirm calls"),
+	("word_filter", "фильтр слов", "word filter"),
+	("compact_mode", "компактный режим", "compact mode"),
+]
+# Percent values mean the same on Android and Desktop, 100 is the look of Telegram.
+VALUE_SETTINGS = [
+	("font_size", "размер шрифта, %", "font size, %"),
+	("bubble_width", "ширина пузырей, %", "bubble width, %"),
+	("avatar_rounding", "скругление аватарок, %", "avatar rounding, %"),
+	("word_filter_list", "слова для фильтра", "filter words"),
 ]
 MEDIA = [
 	("photo", "фото", "photo"), ("video", "видео", "video"), ("voice", "голосовое", "voice message"),
@@ -185,6 +200,7 @@ BLOCKS = [
 	B("act_send", "send", "stack", "отправить {TEXT} в чат {CHAT}", "send {TEXT} to chat {CHAT}", [("TEXT", "t", "", None), CHAT]),
 	B("act_send_silent", "send", "stack", "отправить без звука {TEXT} в чат {CHAT}", "send silently {TEXT} to chat {CHAT}", [("TEXT", "t", "", None), CHAT]),
 	B("act_schedule", "send", "stack", "отправить {TEXT} в чат {CHAT} через {N} минут", "send {TEXT} to chat {CHAT} in {N} minutes", [("TEXT", "t", "", None), CHAT, ("N", "n", "60", None)]),
+	B("act_send_file", "send", "stack", "отправить {KIND} {FILE} в чат {CHAT} с подписью {TEXT}", "send {KIND} {FILE} to chat {CHAT} with caption {TEXT}", [("KIND", "m", "photo", [("photo", "фото", "photo"), ("file", "файл", "file")]), ("FILE", "t", "", None), CHAT, ("TEXT", "t", "", None)]),
 	B("act_reply", "send", "stack", "ответить {TEXT}", "reply {TEXT}", [("TEXT", "t", "", None)]),
 	B("act_forward", "send", "stack", "переслать сообщение в чат {CHAT}", "forward message to chat {CHAT}", [CHAT]),
 	B("act_edit", "send", "stack", "изменить текст сообщения на {TEXT}", "edit message text to {TEXT}", [("TEXT", "t", "", None)]),
@@ -237,10 +253,13 @@ BLOCKS = [
 	# System
 	B("sys_setting", "system", "stack", "{ACT} настройку {S}", "{ACT} setting {S}", [("ACT", "m", "on", [("on", "включить", "enable"), ("off", "выключить", "disable")]), ("S", "m", "keep_deleted", YESNO_SETTINGS)]),
 	B("sys_setting_get", "system", "bool", "настройка {S} включена?", "setting {S} is on?", [("S", "m", "keep_deleted", YESNO_SETTINGS)]),
+	B("sys_value", "system", "stack", "настройке {S} задать значение {VALUE}", "set setting {S} to {VALUE}", [("S", "m", "font_size", VALUE_SETTINGS), ("VALUE", "t", "100", None)]),
+	B("sys_value_get", "system", "rep", "значение настройки {S}", "value of setting {S}", [("S", "m", "font_size", VALUE_SETTINGS)]),
 	B("sys_url", "system", "stack", "открыть ссылку {URL}", "open link {URL}", [("URL", "t", "https://", None)]),
 	B("sys_copy", "system", "stack", "скопировать {TEXT}", "copy {TEXT}", [("TEXT", "t", "", None)]),
 	B("sys_clipboard", "system", "rep", "текст из буфера обмена", "clipboard text"),
 	B("sys_http", "system", "stack", "загрузить {URL} в {VAR}", "download {URL} into {VAR}", [("URL", "t", "https://", None), ("VAR", "v", "x", None)]),
+	B("sys_http_post", "system", "stack", "отправить POST {BODY} как {TYPE} на {URL}, ответ в {VAR}", "POST {BODY} as {TYPE} to {URL}, reply into {VAR}", [("BODY", "t", "", None), ("TYPE", "m", "json", [("json", "JSON", "JSON"), ("form", "форму", "form"), ("text", "текст", "text")]), ("URL", "t", "https://", None), ("VAR", "v", "x", None)]),
 	B("sys_platform", "system", "rep", "платформа", "platform"),
 	B("sys_battery", "system", "rep", "заряд батареи", "battery level", plat="a"),
 	B("sys_charging", "system", "bool", "заряжается?", "charging?", plat="a"),

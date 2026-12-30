@@ -243,15 +243,17 @@ index 00000000..2008d73d
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/DarGramSettings.java b/TMessagesProj/src/main/java/org/telegram/messenger/DarGramSettings.java
 new file mode 100644
-index 00000000..f8edf723
+index 00000000..522e987c
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/DarGramSettings.java
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,296 @@
 +package org.telegram.messenger;
 +
 +import android.content.Context;
 +import android.content.SharedPreferences;
 +import android.text.TextUtils;
++
++import org.telegram.ui.ActionBar.Theme;
 +
 +import java.util.ArrayList;
 +import java.util.Locale;
@@ -273,9 +275,14 @@ index 00000000..f8edf723
 +	public static final String KEY_CONFIRM_CALL = "confirm_call";
 +	public static final String KEY_WORD_FILTER = "word_filter";
 +	public static final String KEY_WORD_FILTER_LIST = "word_filter_list";
++	public static final String KEY_COMPACT_MODE = "compact_mode";
++	public static final String KEY_FONT_SIZE = "font_size";
 +	public static final String KEY_BUBBLE_WIDTH = "bubble_width";
 +	public static final String KEY_AVATAR_ROUNDING = "avatar_rounding";
 +
++	public static final int FONT_SIZE_MIN = 12;
++	public static final int FONT_SIZE_MAX = 30;
++	public static final int FONT_SIZE_NORMAL = 16; // 100% in scripts.
 +	public static final int BUBBLE_WIDTH_MIN = 50;
 +	public static final int BUBBLE_WIDTH_DEFAULT = 100;
 +	public static final int AVATAR_ROUNDING_DEFAULT = 100;
@@ -336,6 +343,7 @@ index 00000000..f8edf723
 +			case KEY_CONFIRM_VOICE: return confirmVoice;
 +			case KEY_CONFIRM_CALL: return confirmCall;
 +			case KEY_WORD_FILTER: return wordFilter;
++			case KEY_COMPACT_MODE: return SharedConfig.compactMode;
 +		}
 +		return false;
 +	}
@@ -354,9 +362,59 @@ index 00000000..f8edf723
 +			case KEY_CONFIRM_VOICE: confirmVoice = value; break;
 +			case KEY_CONFIRM_CALL: confirmCall = value; break;
 +			case KEY_WORD_FILTER: wordFilter = value; break;
++			case KEY_COMPACT_MODE:
++				if (SharedConfig.compactMode != value) {
++					SharedConfig.toggleCompactMode();
++					Theme.applyChatTheme(false, false);
++					NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetNewWallpapper);
++				}
++				return;
 +			default: return;
 +		}
 +		getPreferences().edit().putBoolean(key, value).apply();
++		if (KEY_HIDE_STORIES.equals(key)) {
++			notifyAccounts(NotificationCenter.storiesUpdated);
++		} else if (KEY_HIDE_FOLDER_TABS.equals(key)) {
++			notifyAccounts(NotificationCenter.dialogFiltersUpdated);
++		}
++	}
++
++	public static void notifyAccounts(int event) {
++		for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
++			if (UserConfig.getInstance(a).isClientActivated()) {
++				NotificationCenter.getInstance(a).postNotificationName(event);
++			}
++		}
++	}
++
++	// Settings that scripts read and change as a number, all in percent.
++	public static int getNumber(String key) {
++		load();
++		switch (key) {
++			case KEY_FONT_SIZE: return Math.round(SharedConfig.fontSize * 100f / FONT_SIZE_NORMAL);
++			case KEY_BUBBLE_WIDTH: return bubbleWidth;
++			case KEY_AVATAR_ROUNDING: return avatarRounding;
++		}
++		return 0;
++	}
++
++	public static void setNumber(String key, int value) {
++		switch (key) {
++			case KEY_FONT_SIZE: setFontSize(Math.round(value * FONT_SIZE_NORMAL / 100f)); break;
++			case KEY_BUBBLE_WIDTH: setBubbleWidth(value); break;
++			case KEY_AVATAR_ROUNDING: setAvatarRounding(value); break;
++		}
++	}
++
++	public static void setFontSize(int value) {
++		value = clamp(value, FONT_SIZE_MIN, FONT_SIZE_MAX);
++		if (value == SharedConfig.fontSize) {
++			return;
++		}
++		SharedConfig.fontSize = value;
++		SharedConfig.fontSizeIsDefault = false;
++		ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Context.MODE_PRIVATE).edit().putInt("fons_size", value).apply();
++		Theme.createCommonMessageResources();
 +	}
 +
 +	public static void setWordFilterList(String value) {
@@ -906,10 +964,10 @@ index 00000000..b1d66788
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/automation/DarGramAutomation.java b/TMessagesProj/src/main/java/org/telegram/messenger/automation/DarGramAutomation.java
 new file mode 100644
-index 00000000..52df560e
+index 00000000..aff988af
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/automation/DarGramAutomation.java
-@@ -0,0 +1,1964 @@
+@@ -0,0 +1,2095 @@
 +package org.telegram.messenger.automation;
 +
 +import android.app.NotificationChannel;
@@ -920,14 +978,18 @@ index 00000000..52df560e
 +import android.content.Context;
 +import android.content.Intent;
 +import android.content.SharedPreferences;
++import android.graphics.BitmapFactory;
 +import android.media.Ringtone;
 +import android.media.RingtoneManager;
++import android.net.Uri;
 +import android.os.BatteryManager;
 +import android.os.Build;
 +import android.os.SystemClock;
 +import android.os.VibrationEffect;
 +import android.os.Vibrator;
 +import android.text.TextUtils;
++import android.webkit.MimeTypeMap;
++import android.webkit.URLUtil;
 +import android.widget.Toast;
 +
 +import androidx.core.app.NotificationCompat;
@@ -937,16 +999,18 @@ index 00000000..52df560e
 +import org.json.JSONObject;
 +import org.telegram.SQLite.SQLiteCursor;
 +import org.telegram.SQLite.SQLiteDatabase;
++import org.telegram.messenger.AccountInstance;
 +import org.telegram.messenger.AndroidUtilities;
 +import org.telegram.messenger.ApplicationLoader;
 +import org.telegram.messenger.ChatObject;
 +import org.telegram.messenger.DarGramSettings;
 +import org.telegram.messenger.DialogObject;
++import org.telegram.messenger.FileLoader;
 +import org.telegram.messenger.FileLog;
++import org.telegram.messenger.MediaController;
 +import org.telegram.messenger.MessageObject;
 +import org.telegram.messenger.MessagesController;
 +import org.telegram.messenger.MessagesStorage;
-+import org.telegram.messenger.NotificationCenter;
 +import org.telegram.messenger.NotificationsController;
 +import org.telegram.messenger.R;
 +import org.telegram.messenger.SendMessagesHelper;
@@ -964,15 +1028,21 @@ index 00000000..52df560e
 +import org.telegram.ui.LaunchActivity;
 +
 +import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
 +import java.io.InputStream;
++import java.io.OutputStream;
 +import java.net.HttpURLConnection;
 +import java.net.URL;
++import java.nio.charset.StandardCharsets;
 +import java.util.ArrayList;
 +import java.util.Calendar;
 +import java.util.Collections;
 +import java.util.HashMap;
 +import java.util.Locale;
 +import java.util.Random;
++import java.util.concurrent.Callable;
 +import java.util.regex.Matcher;
 +import java.util.regex.Pattern;
 +
@@ -987,6 +1057,8 @@ index 00000000..52df560e
 +	private static final int MAX_RUNS = 50;
 +	private static final int MAX_LOG = 300;
 +	private static final int MAX_SENDS_PER_MINUTE = 20;
++	private static final int MAX_DOWNLOAD = 1024 * 1024;
++	private static final int MAX_FILE_DOWNLOAD = 50 * 1024 * 1024;
 +	private static final long SLICE_MS = 6;
 +	private static final long YIELD_MS = 16;
 +
@@ -1259,7 +1331,7 @@ index 00000000..52df560e
 +			context.message = message;
 +			context.dialogId = dialogId;
 +			if (message.isOut()) {
-+				if (consumeSent(dialogId, message.messageText != null ? message.messageText.toString() : "")) {
++				if (consumeSent(dialogId, messageOwnText(message), !mediaType(message).isEmpty())) {
 +					continue;
 +				}
 +				fire("ev_outgoing", context, null);
@@ -1901,6 +1973,9 @@ index 00000000..52df560e
 +				send(run, dialogId, text, null, "act_send_silent".equals(block.type), schedule);
 +				return;
 +			}
++			case "act_send_file":
++				sendFile(run, resolveDialog(ctx.account, eval(run, block.arg("CHAT"))), str(eval(run, block.arg("FILE"))).trim(), str(eval(run, block.arg("TEXT"))), "photo".equals(block.literal("KIND")));
++				return;
 +			case "act_reply": {
 +				MessageObject message = actionMessage(run);
 +				if (message != null) {
@@ -2047,15 +2122,18 @@ index 00000000..52df560e
 +				clearLog();
 +				return;
 +
-+			case "sys_setting": {
++			case "sys_setting":
++				DarGramSettings.set(block.literal("S"), "on".equals(block.literal("ACT")));
++				return;
++			case "sys_value": {
 +				String key = block.literal("S");
-+				DarGramSettings.set(key, "on".equals(block.literal("ACT")));
-+				if (DarGramSettings.KEY_HIDE_STORIES.equals(key)) {
-+					for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-+						if (UserConfig.getInstance(a).isClientActivated()) {
-+							NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.storiesUpdated);
-+						}
-+					}
++				String value = str(eval(run, block.arg("VALUE")));
++				if (DarGramSettings.KEY_WORD_FILTER_LIST.equals(key)) {
++					DarGramSettings.setWordFilterList(value);
++				} else if (isNumber(value)) {
++					DarGramSettings.setNumber(key, (int) Math.round(num(value)));
++				} else {
++					writeLog(run.script, t("A number is needed: ", "Нужно число: ") + value);
 +				}
 +				return;
 +			}
@@ -2074,21 +2152,18 @@ index 00000000..52df560e
 +				}
 +				return;
 +			}
-+			case "sys_http": {
++			case "sys_http":
++			case "sys_http_post": {
++				boolean post = "sys_http_post".equals(block.type);
 +				String url = str(eval(run, block.arg("URL"))).trim();
++				String body = post ? str(eval(run, block.arg("BODY"))) : null;
++				String type = post ? contentType(block.literal("TYPE")) : null;
 +				String variable = name(run, block, "VAR");
-+				run.suspended = true;
-+				Utilities.globalQueue.postRunnable(() -> {
-+					String result = download(url);
-+					AndroidUtilities.runOnUIThread(() -> {
-+						if (result == null) {
-+							writeLog(run.script, t("Could not load ", "Не удалось загрузить ") + url);
-+						}
-+						variables.put(variable, result != null ? result : "");
-+						if (!run.done) {
-+							continueRun(run);
-+						}
-+					});
++				inBackground(run, () -> download(url, body, type), result -> {
++					if (result == null) {
++						writeLog(run.script, t("Could not load ", "Не удалось загрузить ") + url);
++					}
++					variables.put(variable, result != null ? result : "");
 +				});
 +				return;
 +			}
@@ -2135,14 +2210,60 @@ index 00000000..52df560e
 +		params.notify = !silent;
 +		params.scheduleDate = schedule;
 +		if (schedule == 0) {
-+			rememberSent(dialogId, text);
++			rememberSent(dialogId, text, false);
 +		}
 +		SendMessagesHelper.getInstance(run.context.account).sendMessage(params);
 +	}
 +
-+	private static void rememberSent(long dialogId, String text) {
++	private static void sendFile(Run run, long dialogId, String source, String caption, boolean photo) {
++		int limit = MessagesController.getInstance(run.context.account).getCaptionMaxLengthLimit();
++		if (dialogId == 0) {
++			writeLog(run.script, t("Chat not found", "Чат не найден"));
++			return;
++		} else if (caption.codePointCount(0, caption.length()) > limit) {
++			writeLog(run.script, t("The caption is too long, the limit is ", "Слишком длинная подпись, предел ") + limit);
++			return;
++		} else if (source.isEmpty() || !checkSendLimit(run)) {
++			return;
++		}
++		inBackground(run, () -> loadFile(source), path -> {
++			if (path == null) {
++				writeLog(run.script, t("Could not open the file ", "Не удалось открыть файл ") + source);
++				return;
++			}
++			AccountInstance account = AccountInstance.getInstance(run.context.account);
++			rememberSent(dialogId, caption, true);
++			if (photo && isImage(path)) {
++				SendMessagesHelper.prepareSendingPhoto(account, path, null, dialogId, null, null, null, caption, null, null, null, 0, null, true, 0, 0, null);
++			} else {
++				ArrayList<String> paths = new ArrayList<>(Collections.singletonList(path));
++				SendMessagesHelper.prepareSendingDocuments(account, paths, paths, null, caption, null, null, dialogId, null, null, null, null, null, true, 0, 0, null, null, 0, false, 0, 0, null);
++			}
++		});
++	}
++
++	// Returns the path of the file to send: a link is downloaded, a document picked in the editor is copied.
++	private static String loadFile(String source) throws IOException {
++		if (URLUtil.isNetworkUrl(source)) {
++			return downloadFile(source);
++		} else if (source.startsWith("content://")) {
++			return MediaController.copyFileToCache(Uri.parse(source), null);
++		}
++		File file = new File(source.startsWith("file://") ? Uri.parse(source).getPath() : source);
++		// A script must not send DarGram's own data, like the account keys.
++		return file.isFile() && file.canRead() && !AndroidUtilities.isInternalUri(Uri.fromFile(file)) ? file.getAbsolutePath() : null;
++	}
++
++	private static boolean isImage(String path) {
++		BitmapFactory.Options options = new BitmapFactory.Options();
++		options.inJustDecodeBounds = true;
++		BitmapFactory.decodeFile(path, options);
++		return options.outWidth > 0;
++	}
++
++	private static void rememberSent(long dialogId, String text, boolean media) {
 +		long now = SystemClock.elapsedRealtime();
-+		recentSent.add(dialogId + ":" + text);
++		recentSent.add(sentKey(dialogId, text, media));
 +		recentSentTime.add(now);
 +		while (!recentSentTime.isEmpty() && now - recentSentTime.get(0) > 15000) {
 +			recentSent.remove(0);
@@ -2150,8 +2271,12 @@ index 00000000..52df560e
 +		}
 +	}
 +
-+	private static boolean consumeSent(long dialogId, String text) {
-+		int index = recentSent.indexOf(dialogId + ":" + text);
++	private static String sentKey(long dialogId, String text, boolean media) {
++		return dialogId + (media ? "+" : ":") + text;
++	}
++
++	private static boolean consumeSent(long dialogId, String text, boolean media) {
++		int index = recentSent.indexOf(sentKey(dialogId, text, media));
 +		if (index >= 0 && SystemClock.elapsedRealtime() - recentSentTime.get(index) < 15000) {
 +			recentSent.remove(index);
 +			recentSentTime.remove(index);
@@ -2186,31 +2311,91 @@ index 00000000..52df560e
 +		}
 +	}
 +
-+	private static String download(String url) {
-+		HttpURLConnection connection = null;
-+		try {
-+			connection = (HttpURLConnection) new URL(url).openConnection();
-+			connection.setConnectTimeout(15000);
-+			connection.setReadTimeout(15000);
-+			connection.setInstanceFollowRedirects(true);
-+			InputStream stream = connection.getInputStream();
++	// Pauses the script, does the work off the UI thread and passes its result back, null if it failed.
++	private static <T> void inBackground(Run run, Callable<T> work, Utilities.Callback<T> done) {
++		run.suspended = true;
++		Utilities.externalNetworkQueue.postRunnable(() -> {
++			T result = null;
++			try {
++				result = work.call();
++			} catch (Exception e) {
++				FileLog.e(e);
++			}
++			T value = result;
++			AndroidUtilities.runOnUIThread(() -> {
++				if (!run.done) {
++					done.run(value);
++					continueRun(run);
++				}
++			});
++		});
++	}
++
++	private static String contentType(String type) {
++		return ("json".equals(type) ? "application/json" : "form".equals(type) ? "application/x-www-form-urlencoded" : "text/plain") + "; charset=utf-8";
++	}
++
++	// Sends a POST request if there is a body, a GET request otherwise.
++	private static HttpURLConnection connect(String url, String body, String contentType) throws IOException {
++		HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
++		connection.setConnectTimeout(15000);
++		connection.setReadTimeout(15000);
++		if (body != null) {
++			connection.setRequestMethod("POST");
++			connection.setRequestProperty("Content-Type", contentType);
++			connection.setDoOutput(true);
++			try (OutputStream output = connection.getOutputStream()) {
++				output.write(body.getBytes(StandardCharsets.UTF_8));
++			}
++		}
++		return connection;
++	}
++
++	// Stops soon after the limit, returns how much was copied.
++	private static int copy(InputStream input, OutputStream output, int limit) throws IOException {
++		byte[] buffer = new byte[8192];
++		int total = 0;
++		int read;
++		while (total <= limit && (read = input.read(buffer)) > 0) {
++			output.write(buffer, 0, read);
++			total += read;
++		}
++		return total;
++	}
++
++	private static String download(String url, String body, String contentType) throws IOException {
++		HttpURLConnection connection = connect(url, body, contentType);
++		try (InputStream input = connection.getInputStream()) {
 +			ByteArrayOutputStream output = new ByteArrayOutputStream();
-+			byte[] buffer = new byte[8192];
-+			int read;
-+			while ((read = stream.read(buffer)) > 0) {
-+				output.write(buffer, 0, read);
-+				if (output.size() > 1024 * 1024) {
-+					break;
++			copy(input, output, MAX_DOWNLOAD);
++			return output.toString("UTF-8");
++		} finally {
++			connection.disconnect();
++		}
++	}
++
++	private static String downloadFile(String url) throws IOException {
++		HttpURLConnection connection = connect(url, null, null);
++		try (InputStream input = connection.getInputStream()) {
++			String name = FileLoader.fixFileName(Uri.parse(url).getLastPathSegment());
++			if (TextUtils.isEmpty(name)) {
++				name = "file";
++			}
++			String type = connection.getContentType();
++			String extension = type == null ? null : MimeTypeMap.getSingleton().getExtensionFromMimeType(type.split(";")[0].trim());
++			if (name.indexOf('.') < 0 && extension != null) {
++				name += "." + extension;
++			}
++			File file = MediaController.createFileInCache(name, null);
++			try (FileOutputStream output = new FileOutputStream(file)) {
++				if (copy(input, output, MAX_FILE_DOWNLOAD) <= MAX_FILE_DOWNLOAD) {
++					return file.getAbsolutePath();
 +				}
 +			}
-+			stream.close();
-+			return output.toString("UTF-8");
-+		} catch (Exception e) {
++			file.delete();
 +			return null;
 +		} finally {
-+			if (connection != null) {
-+				connection.disconnect();
-+			}
++			connection.disconnect();
 +		}
 +	}
 +
@@ -2617,6 +2802,10 @@ index 00000000..52df560e
 +
 +			case "sys_setting_get":
 +				return DarGramSettings.get(block.literal("S"));
++			case "sys_value_get": {
++				String key = block.literal("S");
++				return DarGramSettings.KEY_WORD_FILTER_LIST.equals(key) ? DarGramSettings.wordFilterList : (Object) (double) DarGramSettings.getNumber(key);
++			}
 +			case "sys_clipboard": {
 +				ClipboardManager clipboard = (ClipboardManager) ApplicationLoader.applicationContext.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
 +				if (clipboard != null && clipboard.hasPrimaryClip() && clipboard.getPrimaryClip() != null && clipboard.getPrimaryClip().getItemCount() > 0) {
@@ -2876,10 +3065,10 @@ index 00000000..52df560e
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/automation/DarGramBlocks.java b/TMessagesProj/src/main/java/org/telegram/messenger/automation/DarGramBlocks.java
 new file mode 100644
-index 00000000..1fdf0fe6
+index 00000000..dda4399c
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/automation/DarGramBlocks.java
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,199 @@
 +package org.telegram.messenger.automation;
 +
 +// Generated by tools/blocks.py in the DarGram repository. Edit the generator, not this file.
@@ -3021,6 +3210,7 @@ index 00000000..1fdf0fe6
 +		new Def("act_send", 8, Def.SHAPE_STACK, "отправить {TEXT} в чат {CHAT}", "send {TEXT} to chat {CHAT}", "", "", new Input[]{new Input("TEXT", 't', "", null, null, null), new Input("CHAT", 't', "", null, null, null)}),
 +		new Def("act_send_silent", 8, Def.SHAPE_STACK, "отправить без звука {TEXT} в чат {CHAT}", "send silently {TEXT} to chat {CHAT}", "", "", new Input[]{new Input("TEXT", 't', "", null, null, null), new Input("CHAT", 't', "", null, null, null)}),
 +		new Def("act_schedule", 8, Def.SHAPE_STACK, "отправить {TEXT} в чат {CHAT} через {N} минут", "send {TEXT} to chat {CHAT} in {N} minutes", "", "", new Input[]{new Input("TEXT", 't', "", null, null, null), new Input("CHAT", 't', "", null, null, null), new Input("N", 'n', "60", null, null, null)}),
++		new Def("act_send_file", 8, Def.SHAPE_STACK, "отправить {KIND} {FILE} в чат {CHAT} с подписью {TEXT}", "send {KIND} {FILE} to chat {CHAT} with caption {TEXT}", "", "", new Input[]{new Input("KIND", 'm', "photo", new String[]{"photo", "file"}, new String[]{"фото", "файл"}, new String[]{"photo", "file"}), new Input("FILE", 't', "", null, null, null), new Input("CHAT", 't', "", null, null, null), new Input("TEXT", 't', "", null, null, null)}),
 +		new Def("act_reply", 8, Def.SHAPE_STACK, "ответить {TEXT}", "reply {TEXT}", "", "", new Input[]{new Input("TEXT", 't', "", null, null, null)}),
 +		new Def("act_forward", 8, Def.SHAPE_STACK, "переслать сообщение в чат {CHAT}", "forward message to chat {CHAT}", "", "", new Input[]{new Input("CHAT", 't', "", null, null, null)}),
 +		new Def("act_edit", 8, Def.SHAPE_STACK, "изменить текст сообщения на {TEXT}", "edit message text to {TEXT}", "", "", new Input[]{new Input("TEXT", 't', "", null, null, null)}),
@@ -3059,12 +3249,15 @@ index 00000000..1fdf0fe6
 +		new Def("tm_format", 12, Def.SHAPE_REP, "время {T} в виде {FMT}", "time {T} as {FMT}", "", "", new Input[]{new Input("T", 'n', "", null, null, null), new Input("FMT", 't', "dd.MM.yyyy HH:mm", null, null, null)}),
 +		new Def("tm_timer", 12, Def.SHAPE_REP, "секунд с начала скрипта", "seconds since script start", "", "", new Input[]{}),
 +		new Def("tm_days", 12, Def.SHAPE_REP, "дней до {D}.{MO}", "days until {D}.{MO}", "", "", new Input[]{new Input("D", 'n', "1", null, null, null), new Input("MO", 'n', "1", null, null, null)}),
-+		new Def("sys_setting", 13, Def.SHAPE_STACK, "{ACT} настройку {S}", "{ACT} setting {S}", "", "", new Input[]{new Input("ACT", 'm', "on", new String[]{"on", "off"}, new String[]{"включить", "выключить"}, new String[]{"enable", "disable"}), new Input("S", 'm', "keep_deleted", new String[]{"keep_deleted", "forward_no_author", "hide_stories", "hide_premium"}, new String[]{"сохранять удалённые", "пересылать без автора", "скрывать истории", "скрывать Premium"}, new String[]{"keep deleted", "forward without author", "hide stories", "hide Premium"})}),
-+		new Def("sys_setting_get", 13, Def.SHAPE_BOOL, "настройка {S} включена?", "setting {S} is on?", "", "", new Input[]{new Input("S", 'm', "keep_deleted", new String[]{"keep_deleted", "forward_no_author", "hide_stories", "hide_premium"}, new String[]{"сохранять удалённые", "пересылать без автора", "скрывать истории", "скрывать Premium"}, new String[]{"keep deleted", "forward without author", "hide stories", "hide Premium"})}),
++		new Def("sys_setting", 13, Def.SHAPE_STACK, "{ACT} настройку {S}", "{ACT} setting {S}", "", "", new Input[]{new Input("ACT", 'm', "on", new String[]{"on", "off"}, new String[]{"включить", "выключить"}, new String[]{"enable", "disable"}), new Input("S", 'm', "keep_deleted", new String[]{"keep_deleted", "forward_no_author", "hide_stories", "hide_premium", "hide_folder_tabs", "show_ids", "confirm_sticker", "confirm_gif", "confirm_voice", "confirm_call", "word_filter", "compact_mode"}, new String[]{"сохранять удалённые", "пересылать без автора", "скрывать истории", "скрывать Premium", "скрывать вкладки папок", "показывать ID", "спрашивать перед стикером", "спрашивать перед GIF", "спрашивать перед голосовым", "спрашивать перед звонком", "фильтр слов", "компактный режим"}, new String[]{"keep deleted", "forward without author", "hide stories", "hide Premium", "hide folder tabs", "show IDs", "confirm stickers", "confirm GIFs", "confirm voice messages", "confirm calls", "word filter", "compact mode"})}),
++		new Def("sys_setting_get", 13, Def.SHAPE_BOOL, "настройка {S} включена?", "setting {S} is on?", "", "", new Input[]{new Input("S", 'm', "keep_deleted", new String[]{"keep_deleted", "forward_no_author", "hide_stories", "hide_premium", "hide_folder_tabs", "show_ids", "confirm_sticker", "confirm_gif", "confirm_voice", "confirm_call", "word_filter", "compact_mode"}, new String[]{"сохранять удалённые", "пересылать без автора", "скрывать истории", "скрывать Premium", "скрывать вкладки папок", "показывать ID", "спрашивать перед стикером", "спрашивать перед GIF", "спрашивать перед голосовым", "спрашивать перед звонком", "фильтр слов", "компактный режим"}, new String[]{"keep deleted", "forward without author", "hide stories", "hide Premium", "hide folder tabs", "show IDs", "confirm stickers", "confirm GIFs", "confirm voice messages", "confirm calls", "word filter", "compact mode"})}),
++		new Def("sys_value", 13, Def.SHAPE_STACK, "настройке {S} задать значение {VALUE}", "set setting {S} to {VALUE}", "", "", new Input[]{new Input("S", 'm', "font_size", new String[]{"font_size", "bubble_width", "avatar_rounding", "word_filter_list"}, new String[]{"размер шрифта, %", "ширина пузырей, %", "скругление аватарок, %", "слова для фильтра"}, new String[]{"font size, %", "bubble width, %", "avatar rounding, %", "filter words"}), new Input("VALUE", 't', "100", null, null, null)}),
++		new Def("sys_value_get", 13, Def.SHAPE_REP, "значение настройки {S}", "value of setting {S}", "", "", new Input[]{new Input("S", 'm', "font_size", new String[]{"font_size", "bubble_width", "avatar_rounding", "word_filter_list"}, new String[]{"размер шрифта, %", "ширина пузырей, %", "скругление аватарок, %", "слова для фильтра"}, new String[]{"font size, %", "bubble width, %", "avatar rounding, %", "filter words"})}),
 +		new Def("sys_url", 13, Def.SHAPE_STACK, "открыть ссылку {URL}", "open link {URL}", "", "", new Input[]{new Input("URL", 't', "https://", null, null, null)}),
 +		new Def("sys_copy", 13, Def.SHAPE_STACK, "скопировать {TEXT}", "copy {TEXT}", "", "", new Input[]{new Input("TEXT", 't', "", null, null, null)}),
 +		new Def("sys_clipboard", 13, Def.SHAPE_REP, "текст из буфера обмена", "clipboard text", "", "", new Input[]{}),
 +		new Def("sys_http", 13, Def.SHAPE_STACK, "загрузить {URL} в {VAR}", "download {URL} into {VAR}", "", "", new Input[]{new Input("URL", 't', "https://", null, null, null), new Input("VAR", 'v', "x", null, null, null)}),
++		new Def("sys_http_post", 13, Def.SHAPE_STACK, "отправить POST {BODY} как {TYPE} на {URL}, ответ в {VAR}", "POST {BODY} as {TYPE} to {URL}, reply into {VAR}", "", "", new Input[]{new Input("BODY", 't', "", null, null, null), new Input("TYPE", 'm', "json", new String[]{"json", "form", "text"}, new String[]{"JSON", "форму", "текст"}, new String[]{"JSON", "form", "text"}), new Input("URL", 't', "https://", null, null, null), new Input("VAR", 'v', "x", null, null, null)}),
 +		new Def("sys_platform", 13, Def.SHAPE_REP, "платформа", "platform", "", "", new Input[]{}),
 +		new Def("sys_battery", 13, Def.SHAPE_REP, "заряд батареи", "battery level", "", "", new Input[]{}),
 +		new Def("sys_charging", 13, Def.SHAPE_BOOL, "заряжается?", "charging?", "", "", new Input[]{}),
@@ -3200,10 +3393,10 @@ index 00000000..e51ae085
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/automation/Input.java b/TMessagesProj/src/main/java/org/telegram/messenger/automation/Input.java
 new file mode 100644
-index 00000000..8a75301e
+index 00000000..90e1bc61
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/automation/Input.java
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,51 @@
 +package org.telegram.messenger.automation;
 +
 +public class Input {
@@ -3249,6 +3442,10 @@ index 00000000..8a75301e
 +
 +	public boolean isChat() {
 +		return type == TEXT && ("CHAT".equals(name) || "USER".equals(name));
++	}
++
++	public boolean isFile() {
++		return type == TEXT && "FILE".equals(name);
 +	}
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/automation/Script.java b/TMessagesProj/src/main/java/org/telegram/messenger/automation/Script.java
@@ -4209,10 +4406,10 @@ index 00000000..549178b2
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/DarGram/DarGramBlocksView.java b/TMessagesProj/src/main/java/org/telegram/ui/DarGram/DarGramBlocksView.java
 new file mode 100644
-index 00000000..43c817c0
+index 00000000..6b9a1bcb
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/DarGram/DarGramBlocksView.java
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,744 @@
 +package org.telegram.ui.DarGram;
 +
 +import static org.telegram.messenger.AndroidUtilities.dp;
@@ -4224,6 +4421,7 @@ index 00000000..43c817c0
 +import android.graphics.Paint;
 +import android.graphics.Path;
 +import android.graphics.RectF;
++import android.net.Uri;
 +import android.text.TextPaint;
 +import android.view.MotionEvent;
 +import android.view.ViewConfiguration;
@@ -4231,6 +4429,7 @@ index 00000000..43c817c0
 +import android.widget.OverScroller;
 +
 +import org.telegram.messenger.AndroidUtilities;
++import org.telegram.messenger.MediaController;
 +import org.telegram.messenger.UserConfig;
 +import org.telegram.messenger.automation.Block;
 +import org.telegram.messenger.automation.DarGramAutomation;
@@ -4506,6 +4705,10 @@ index 00000000..43c817c0
 +			if (!title.isEmpty()) {
 +				value = title;
 +			}
++		}
++		if (input.isFile()) {
++			String name = value.startsWith("content://") ? MediaController.getFileName(Uri.parse(value)) : value.substring(value.lastIndexOf('/') + 1);
++			value = name.isEmpty() ? value : name;
 +		}
 +		value = value.replace('\n', ' ');
 +		if (value.length() > 28) {
@@ -4953,10 +5156,10 @@ index 00000000..43c817c0
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/DarGram/DarGramScriptActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/DarGram/DarGramScriptActivity.java
 new file mode 100644
-index 00000000..67fc9de1
+index 00000000..25730b3e
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/DarGram/DarGramScriptActivity.java
-@@ -0,0 +1,710 @@
+@@ -0,0 +1,750 @@
 +package org.telegram.ui.DarGram;
 +
 +import static org.telegram.messenger.AndroidUtilities.dp;
@@ -4964,7 +5167,9 @@ index 00000000..67fc9de1
 +
 +import android.content.ClipData;
 +import android.content.ClipboardManager;
++import android.app.Activity;
 +import android.content.Context;
++import android.content.Intent;
 +import android.graphics.drawable.GradientDrawable;
 +import android.os.Bundle;
 +import android.text.InputType;
@@ -5011,6 +5216,7 @@ index 00000000..67fc9de1
 +	private static final int MENU_EXPORT = 4;
 +	private static final int MENU_LOG = 5;
 +	private static final int MENU_STOP = 6;
++	private static final int REQUEST_FILE = 1;
 +
 +	private static Block clipboard;
 +
@@ -5031,6 +5237,8 @@ index 00000000..67fc9de1
 +	private ArrayList<Block> selectedMouth;
 +	private Block slotOwner;
 +	private String slotInput;
++	private Block fileOwner;
++	private Input fileInput;
 +
 +	public DarGramScriptActivity(Script script) {
 +		this.script = script;
@@ -5585,7 +5793,7 @@ index 00000000..67fc9de1
 +		if (input.type == Input.NUMBER) {
 +			edit.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED);
 +			edit.setSingleLine(true);
-+		} else if (input.type == Input.VARIABLE || input.type == Input.LIST || input.isChat()) {
++		} else if (input.type == Input.VARIABLE || input.type == Input.LIST || input.isChat() || input.isFile()) {
 +			edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
 +			edit.setSingleLine(true);
 +		} else {
@@ -5594,6 +5802,8 @@ index 00000000..67fc9de1
 +		}
 +		if (input.isChat()) {
 +			edit.setHint(t("@username, me or chat id", "@имя, me или id чата"));
++		} else if (input.isFile()) {
++			edit.setHint(t("Link or file path", "Ссылка или путь к файлу"));
 +		}
 +		edit.setText(value);
 +		edit.setSelection(edit.length());
@@ -5615,6 +5825,8 @@ index 00000000..67fc9de1
 +		builder.setNegativeButton(t("Cancel", "Отмена"), null);
 +		if (input.isChat()) {
 +			builder.setNeutralButton(t("Choose chat", "Выбрать чат"), (dialog, which) -> chooseChat(owner, input));
++		} else if (input.isFile()) {
++			builder.setNeutralButton(t("Choose file", "Выбрать файл"), (dialog, which) -> chooseFile(owner, input));
 +		}
 +		AlertDialog dialog = builder.create();
 +		showDialog(dialog);
@@ -5633,6 +5845,8 @@ index 00000000..67fc9de1
 +		}
 +		if (input.isChat()) {
 +			return "USER".equals(input.name) ? t("Person", "Человек") : t("Chat", "Чат");
++		} else if (input.isFile()) {
++			return t("File", "Файл");
 +		}
 +		return t("Text", "Текст");
 +	}
@@ -5651,6 +5865,35 @@ index 00000000..67fc9de1
 +			return true;
 +		});
 +		presentFragment(fragment);
++	}
++
++	private void chooseFile(Block owner, Input input) {
++		fileOwner = owner;
++		fileInput = input;
++		Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
++		intent.addCategory(Intent.CATEGORY_OPENABLE);
++		intent.setType("*/*");
++		try {
++			startActivityForResult(intent, REQUEST_FILE);
++		} catch (Exception e) {
++			FileLog.e(e);
++		}
++	}
++
++	@Override
++	public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
++		if (requestCode != REQUEST_FILE || resultCode != Activity.RESULT_OK || data == null || data.getData() == null || fileOwner == null) {
++			return;
++		}
++		try {
++			// Keeps the access after a restart, scripts send the file later.
++			getContext().getContentResolver().takePersistableUriPermission(data.getData(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
++		} catch (Exception e) {
++			FileLog.e(e);
++		}
++		fileOwner.args.put(fileInput.name, data.getData().toString());
++		fileOwner = null;
++		changed();
 +	}
 +
 +	private void run() {
@@ -5939,15 +6182,14 @@ index 00000000..455625a3
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/DarGramSettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/DarGramSettingsActivity.java
 new file mode 100644
-index 00000000..82495cc9
+index 00000000..95dab949
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/DarGramSettingsActivity.java
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,226 @@
 +package org.telegram.ui;
 +
 +import static org.telegram.messenger.LocaleController.getString;
 +
-+import android.app.Activity;
 +import android.content.Context;
 +import android.text.InputType;
 +import android.util.TypedValue;
@@ -5957,14 +6199,12 @@ index 00000000..82495cc9
 +import android.widget.FrameLayout;
 +
 +import org.telegram.messenger.AndroidUtilities;
-+import org.telegram.messenger.ApplicationLoader;
 +import org.telegram.messenger.DarGramSettings;
 +import org.telegram.messenger.LocaleController;
 +import org.telegram.messenger.MessagesController;
 +import org.telegram.messenger.NotificationCenter;
 +import org.telegram.messenger.R;
 +import org.telegram.messenger.SharedConfig;
-+import org.telegram.messenger.UserConfig;
 +import org.telegram.ui.ActionBar.AlertDialog;
 +import org.telegram.ui.ActionBar.Theme;
 +import org.telegram.ui.Components.LayoutHelper;
@@ -5992,9 +6232,6 @@ index 00000000..82495cc9
 +	private static final int ID_WORD_FILTER = 12;
 +	private static final int ID_WORD_LIST = 13;
 +	private static final int ID_COMPACT_MODE = 14;
-+
-+	private static final int FONT_SIZE_MIN = 12;
-+	private static final int FONT_SIZE_MAX = 30;
 +
 +	@Override
 +	protected boolean useSimpleActionBar() {
@@ -6060,7 +6297,7 @@ index 00000000..82495cc9
 +		items.add(UItem.asCheck(ID_COMPACT_MODE, getString(R.string.DarGramCompactMode)).setChecked(SharedConfig.compactMode));
 +		items.add(UItem.asShadow(null));
 +		items.add(UItem.asHeader(getString(R.string.DarGramFontSize)));
-+		items.add(UItem.asIntSlideView(1, FONT_SIZE_MIN, SharedConfig.fontSize, FONT_SIZE_MAX, val -> String.valueOf(val), this::setFontSize));
++		items.add(UItem.asIntSlideView(1, DarGramSettings.FONT_SIZE_MIN, SharedConfig.fontSize, DarGramSettings.FONT_SIZE_MAX, val -> String.valueOf(val), DarGramSettings::setFontSize));
 +		items.add(UItem.asHeader(getString(R.string.DarGramBubbleWidth)));
 +		items.add(UItem.asIntSlideView(1, DarGramSettings.BUBBLE_WIDTH_MIN, DarGramSettings.bubbleWidth, 100, val -> String.format(Locale.US, "%d%%", val), DarGramSettings::setBubbleWidth));
 +		items.add(UItem.asHeader(getString(R.string.DarGramAvatarRounding)));
@@ -6076,12 +6313,6 @@ index 00000000..82495cc9
 +		} else if (item.id == ID_WORD_LIST) {
 +			showWordList();
 +			return;
-+		} else if (item.id == ID_COMPACT_MODE) {
-+			SharedConfig.toggleCompactMode();
-+			Theme.applyChatTheme(false, false);
-+			NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetNewWallpapper);
-+			listView.adapter.update(true);
-+			return;
 +		}
 +		final String key;
 +		switch (item.id) {
@@ -6096,42 +6327,16 @@ index 00000000..82495cc9
 +			case ID_CONFIRM_VOICE: key = DarGramSettings.KEY_CONFIRM_VOICE; break;
 +			case ID_CONFIRM_CALL: key = DarGramSettings.KEY_CONFIRM_CALL; break;
 +			case ID_WORD_FILTER: key = DarGramSettings.KEY_WORD_FILTER; break;
++			case ID_COMPACT_MODE: key = DarGramSettings.KEY_COMPACT_MODE; break;
 +			default: return;
 +		}
 +		DarGramSettings.set(key, !DarGramSettings.get(key));
-+		if (item.id == ID_HIDE_STORIES) {
-+			for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-+				if (UserConfig.getInstance(a).isClientActivated()) {
-+					NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.storiesUpdated);
-+				}
-+			}
-+		} else if (item.id == ID_HIDE_FOLDER_TABS) {
-+			notifyFiltersChanged();
-+		}
 +		listView.adapter.update(true);
 +	}
 +
 +	@Override
 +	protected boolean onLongClick(UItem item, View view, int position, float x, float y) {
 +		return false;
-+	}
-+
-+	private void setFontSize(int size) {
-+		if (size == SharedConfig.fontSize) {
-+			return;
-+		}
-+		SharedConfig.fontSize = size;
-+		SharedConfig.fontSizeIsDefault = false;
-+		ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE).edit().putInt("fons_size", size).apply();
-+		Theme.createCommonMessageResources();
-+	}
-+
-+	private void notifyFiltersChanged() {
-+		for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-+			if (UserConfig.getInstance(a).isClientActivated()) {
-+				NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.dialogFiltersUpdated);
-+			}
-+		}
 +	}
 +
 +	private void showFolderOrder() {
@@ -6164,13 +6369,13 @@ index 00000000..82495cc9
 +			final Integer moved = order.remove(which);
 +			order.add(which - 1, moved);
 +			DarGramSettings.setFolderOrder(currentAccount, order);
-+			notifyFiltersChanged();
++			DarGramSettings.notifyAccounts(NotificationCenter.dialogFiltersUpdated);
 +			listView.adapter.update(true);
 +			AndroidUtilities.runOnUIThread(this::showFolderOrder, 150);
 +		});
 +		builder.setNeutralButton(getString(R.string.DarGramFolderOrderReset), (dialog, which) -> {
 +			DarGramSettings.setFolderOrder(currentAccount, null);
-+			notifyFiltersChanged();
++			DarGramSettings.notifyAccounts(NotificationCenter.dialogFiltersUpdated);
 +			listView.adapter.update(true);
 +		});
 +		builder.setPositiveButton(getString(R.string.Done), null);
