@@ -1,5 +1,5 @@
 diff --git a/TMessagesProj/build.gradle b/TMessagesProj/build.gradle
-index 1bbc8b8..341e9f4 100644
+index 43437a16..f8025339 100644
 --- a/TMessagesProj/build.gradle
 +++ b/TMessagesProj/build.gradle
 @@ -158,6 +158,9 @@ android {
@@ -13,7 +13,7 @@ index 1bbc8b8..341e9f4 100644
  
          multiDexEnabled true
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java b/TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java
-index 918eeb7..a6d565f 100644
+index 918eeb7e..a6d565fe 100644
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java
 @@ -6749,7 +6749,7 @@ public class AndroidUtilities {
@@ -26,7 +26,7 @@ index 918eeb7..a6d565f 100644
              FileLog.e(e);
          }
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
-index 80884ce..8e7d236 100644
+index b541408d..11cb9bb8 100644
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
 @@ -25,6 +25,8 @@ public class BuildVars {
@@ -36,13 +36,13 @@ index 80884ce..8e7d236 100644
 +    // DarGram: BUILD_VERSION_STRING is DarGram's own version, this one is Telegram's.
 +    public static String TELEGRAM_VERSION_STRING = BuildConfig.TELEGRAM_VERSION_STRING;
  
-     // DarGram: api_id and api_hash are entered by the user on first launch, see DarGramApi
+     // DarGram: shared for the app or entered by the user, see DarGramApi
      public static int APP_ID = 0;
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
-index 0234de7..3861572 100644
+index 789c3bc4..9246e446 100644
 --- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
-@@ -6139,6 +6139,15 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+@@ -6140,6 +6140,15 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
  
      private boolean firstAppUpdateCheck = true;
      public void checkAppUpdate(boolean force, Browser.Progress progress) {
@@ -59,10 +59,10 @@ index 0234de7..3861572 100644
              return;
          }
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
-index 3fc9173..29a1e32 100644
+index 3c1e9823..5036f69c 100644
 --- a/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
-@@ -1039,7 +1039,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
+@@ -1043,7 +1043,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                      }
                      break;
              }

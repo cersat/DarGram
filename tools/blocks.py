@@ -33,6 +33,8 @@ def B(id, cat, shape, ru, en, inputs=(), plat="ad", ru2="", en2=""):
 UNITS = [("s", "секунд", "seconds"), ("m", "минут", "minutes"), ("h", "часов", "hours")]
 YESNO_SETTINGS = [
 	("keep_deleted", "сохранять удалённые", "keep deleted"),
+	("edit_history", "хранить историю правок", "keep edit history"),
+	("undo_send", "отмена отправки", "undo send"),
 	("forward_no_author", "пересылать без автора", "forward without author"),
 	("hide_stories", "скрывать истории", "hide stories"),
 	("hide_premium", "скрывать Premium", "hide Premium"),
@@ -59,6 +61,9 @@ MEDIA = [
 	("location", "геопозиция", "location"), ("contact", "контакт", "contact"),
 ]
 CHAT = ("CHAT", "t", "", None)
+WHERE = ("WHERE", "m", "input", [
+	("input", "у поля ввода", "by the message field"), ("menu", "в меню чата", "in the chat menu"),
+	("message", "в меню сообщения", "in the message menu")])
 
 BLOCKS = [
 	# Events
@@ -75,6 +80,10 @@ BLOCKS = [
 	B("ev_every", "events", "hat", "каждые {N} {UNIT}", "every {N} {UNIT}", [("N", "n", "10", None), ("UNIT", "m", "m", UNITS)]),
 	B("ev_daily", "events", "hat", "каждый день в {H} : {M}", "every day at {H} : {M}", [("H", "n", "9", None), ("M", "n", "0", None)]),
 	B("ev_signal", "events", "hat", "когда получен сигнал {NAME}", "when I receive signal {NAME}", [("NAME", "t", "1", None)]),
+	B("ev_command", "events", "hat", "при команде / {NAME}", "on command / {NAME}", [("NAME", "t", "test", None)]),
+	B("ev_terminal", "events", "hat", "при команде {NAME} из терминала", "on command {NAME} from the terminal", [("NAME", "t", "test", None)], plat="d"),
+	B("ev_button", "events", "hat", "при нажатии кнопки {NAME} {WHERE}", "when button {NAME} {WHERE} is pressed", [("NAME", "t", "DarGram", None), WHERE]),
+	B("ev_button_chat", "events", "hat", "при нажатии кнопки {NAME} {WHERE} в чате {CHAT}", "when button {NAME} {WHERE} is pressed in chat {CHAT}", [("NAME", "t", "DarGram", None), WHERE, CHAT]),
 	B("ev_app", "events", "hat", "когда DarGram {STATE}", "when DarGram is {STATE}", [("STATE", "m", "open", [("open", "открыт", "opened"), ("hidden", "свёрнут", "hidden")])]),
 
 	# Control
@@ -178,6 +187,7 @@ BLOCKS = [
 
 	# Message (current event)
 	B("msg_text", "message", "rep", "текст сообщения", "message text"),
+	B("cmd_text", "message", "rep", "текст после команды", "text after the command"),
 	B("msg_chat", "message", "rep", "этот чат", "this chat"),
 	B("msg_chat_title", "message", "rep", "название этого чата", "this chat title"),
 	B("msg_id", "message", "rep", "id сообщения", "message id"),
@@ -208,6 +218,8 @@ BLOCKS = [
 	B("act_react", "send", "stack", "поставить реакцию {EMOJI}", "react with {EMOJI}", [("EMOJI", "t", "", None)]),
 	B("act_pin", "send", "stack", "{ACT} сообщение", "{ACT} message", [("ACT", "m", "pin", [("pin", "закрепить", "pin"), ("unpin", "открепить", "unpin")])]),
 	B("act_read", "send", "stack", "отметить чат {CHAT} прочитанным", "mark chat {CHAT} as read", [CHAT]),
+	B("ui_input", "send", "stack", "написать {TEXT} в поле ввода", "put {TEXT} into the message field", [("TEXT", "t", "", None)]),
+	B("ui_input_get", "send", "rep", "текст в поле ввода", "text in the message field"),
 
 	# Chats
 	B("chat_mute", "chats", "stack", "выключить звук чата {CHAT} на {N} минут", "mute chat {CHAT} for {N} minutes", [CHAT, ("N", "n", "60", None)]),
@@ -235,10 +247,14 @@ BLOCKS = [
 
 	# Notifications
 	B("ntf_toast", "notify", "stack", "показать подсказку {TEXT}", "show tooltip {TEXT}", [("TEXT", "t", "", None)]),
+	B("ui_show", "notify", "stack", "показать окно {TEXT}", "show window {TEXT}", [("TEXT", "t", "", None)]),
+	B("ui_ask", "notify", "stack", "спросить {TEXT}", "ask {TEXT}", [("TEXT", "t", "", None)]),
+	B("ui_answer", "notify", "rep", "ответ", "answer"),
 	B("ntf_notify", "notify", "stack", "показать уведомление {TITLE} с текстом {TEXT}", "show notification {TITLE} with text {TEXT}", [("TITLE", "t", "DarGram", None), ("TEXT", "t", "", None)], plat="a"),
 	B("ntf_sound", "notify", "stack", "проиграть звук уведомления", "play notification sound"),
 	B("ntf_vibrate", "notify", "stack", "вибрация {N} мс", "vibrate {N} ms", [("N", "n", "300", None)], plat="a"),
 	B("ntf_log", "notify", "stack", "записать в журнал {TEXT}", "write to log {TEXT}", [("TEXT", "t", "", None)]),
+	B("ntf_print", "notify", "stack", "вывести {TEXT} в терминал", "print {TEXT} to the terminal", [("TEXT", "t", "", None)], plat="d"),
 	B("ntf_clear_log", "notify", "stack", "очистить журнал", "clear log"),
 
 	# Time
@@ -267,8 +283,86 @@ BLOCKS = [
 	B("sys_foreground", "system", "bool", "DarGram на экране?", "DarGram is on screen?"),
 ]
 
+# What a script can do, shown before it is installed from a chat. The list comes from
+# the blocks themselves, so the author can't hide anything.
+# id, level (0 plain, 1 important, 2 dangerous), role, ru, en
+# role: r reads chat data, c reads data from outside of chats, w sends data out
+# {X} is the list of chats, sites or names taken from the blocks.
+FACTS = [
+	("send", 1, "w", "Отправляет сообщения от вашего имени: {X}", "Sends messages on your behalf: {X}"),
+	("forward", 1, "rw", "Пересылает сообщения: {X}", "Forwards messages: {X}"),
+	("net", 1, "w", "Обращается к сайтам: {X}", "Connects to websites: {X}"),
+	("file", 1, "", "Отправляет файл, который вы сами укажете в редакторе", "Sends a file that you choose in the editor"),
+	("delete_all", 2, "", "Удаляет сообщения у всех", "Deletes messages for everyone"),
+	("delete_me", 1, "", "Удаляет сообщения у вас", "Deletes messages for you"),
+	("edit", 1, "", "Изменяет ваши сообщения", "Edits your messages"),
+	("react", 0, "", "Ставит реакции", "Adds reactions"),
+	("pin", 1, "", "Закрепляет и открепляет сообщения", "Pins and unpins messages"),
+	("read_mark", 0, "", "Отмечает чаты прочитанными: {X}", "Marks chats as read: {X}"),
+	("chats", 1, "", "Меняет звук, архив и закрепление чатов: {X}", "Changes sound, archive and pinning of chats: {X}"),
+	("open", 0, "", "Открывает чаты: {X}", "Opens chats: {X}"),
+	("read_msg", 1, "r", "Видит сообщения, на которые срабатывает", "Sees the messages it reacts to"),
+	("people", 0, "r", "Видит названия чатов, имена и статус людей", "Sees chat names, names and status of people"),
+	("draft", 0, "r", "Читает текст в поле ввода", "Reads the text in the message field"),
+	("clip_read", 2, "c", "Читает буфер обмена, там могут быть пароли", "Reads the clipboard, it may hold passwords"),
+	("clip_write", 0, "", "Заменяет текст в буфере обмена", "Replaces the clipboard text"),
+	("ask", 0, "r", "Задаёт вопросы в окне", "Asks questions in a window"),
+	("show", 0, "", "Показывает окна, подсказки или уведомления", "Shows windows, tooltips or notifications"),
+	("url", 1, "w", "Открывает ссылки: {X}", "Opens links: {X}"),
+	("settings", 1, "", "Меняет настройки DarGram", "Changes DarGram settings"),
+	("scripts", 1, "", "Управляет другими скриптами: {X}", "Controls your other scripts: {X}"),
+]
+
+# Facts of a block: (fact, input with the detail or "", input to check or "", its value)
+def perms(b):
+	id = b["id"]
+	sends = lambda fact, detail="": [(fact, detail, "", "")]
+	table = {
+		"act_send_file": [("send", "CHAT", "", ""), ("net", "FILE", "", "")],
+		"act_reply": sends("send", "@here"),
+		"act_forward": sends("forward", "CHAT"),
+		"act_edit": sends("edit"),
+		"act_delete": [("delete_me", "", "MODE", "me"), ("delete_all", "", "MODE", "all")],
+		"act_react": sends("react"),
+		"act_pin": sends("pin"),
+		"act_read": sends("read_mark", "CHAT"),
+		"chat_open": sends("open", "CHAT"),
+		"ev_message_text": sends("read_msg"),
+		"ui_input_get": sends("draft"),
+		"ui_ask": sends("ask"),
+		"sys_clipboard": sends("clip_read"),
+		"sys_copy": sends("clip_write"),
+		"sys_url": sends("url", "URL"),
+		"sys_http": sends("net", "URL"),
+		"sys_http_post": sends("net", "URL"),
+		"sys_setting": sends("settings"),
+		"sys_value": sends("settings"),
+		"ctl_script": sends("scripts", "NAME"),
+		"ctl_signal": sends("scripts", "NAME"),
+		"ctl_signal_value": sends("scripts", "NAME"),
+		"ctl_stop": [("scripts", "@all", "WHAT", "all")],
+	}
+	if id in table:
+		return table[id]
+	if id in ("act_send", "act_send_silent", "act_schedule"):
+		return sends("send", "CHAT")
+	if id in ("ui_show", "ntf_toast", "ntf_notify"):
+		return sends("show")
+	if id == "msg_chat_title":
+		return sends("people")
+	if id.startswith("msg_") and id not in ("msg_chat", "msg_is_private", "msg_is_group", "msg_is_channel"):
+		return sends("read_msg")
+	if b["cat"] == "chats":
+		return sends("chats", "CHAT") if b["shape"] == "stack" else sends("people")
+	if b["cat"] == "users":
+		return sends("people")
+	return []
+
 SHAPES = ["hat", "stack", "c", "c2", "cap", "ccap", "rep", "bool"]
 TYPES = "tnbmvl"
+
+def fact_index(id):
+	return [f[0] for f in FACTS].index(id)
 
 def check():
 	ids = set()
@@ -287,6 +381,15 @@ def check():
 			assert i[1] in TYPES
 			if i[1] == "m":
 				assert i[3] and i[2] in [k[0] for k in i[3]], b["id"]
+		for fact, detail, cond, value in perms(b):
+			assert ("{X}" in FACTS[fact_index(fact)][3]) == bool(detail), b["id"]
+			assert detail[:1] in ("", "@") or detail in names, b["id"]
+			assert not cond or cond in names, b["id"]
+
+# Block text without its fields.
+def plain(s):
+	import re
+	return " ".join(re.sub(r"\{[A-Z0-9]+\}", "", s).split())
 
 def jstr(s):
 	return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -319,7 +422,20 @@ def java():
 			else:
 				ins.append("new Input(%s, '%s', %s, null, null, null)" % (jstr(i[0]), i[1], jstr(i[2])))
 		inputs = "new Input[]{" + ", ".join(ins) + "}"
-		w("\t\tnew Def(%s, %d, Def.%s, %s, %s, %s, %s, %s)," % (jstr(b["id"]), ci, "SHAPE_" + b["shape"].upper(), jstr(b["ru"]), jstr(b["en"]), jstr(b["ru2"]), jstr(b["en2"]), inputs))
+		facts = "".join(", new Perm(%d, %s, %s, %s)" % (fact_index(p[0]), jstr(p[1]), jstr(p[2]), jstr(p[3])) for p in perms(b))
+		w("\t\tnew Def(%s, %d, Def.%s, %s, %s, %s, %s, %s%s)," % (jstr(b["id"]), ci, "SHAPE_" + b["shape"].upper(), jstr(b["ru"]), jstr(b["en"]), jstr(b["ru2"]), jstr(b["en2"]), inputs, facts))
+	w("\t};")
+	w("")
+	w("\tpublic static final Fact[] FACTS = {")
+	for f in FACTS:
+		w("\t\tnew Fact(%s, %d, %s, %s, %s)," % (jstr(f[0]), f[1], jstr(f[2]), jstr(f[3]), jstr(f[4])))
+	w("\t};")
+	w("")
+	w("\t// Blocks that work only in DarGram Desktop: id, Russian and English text.")
+	w("\tpublic static final String[][] OTHER = {")
+	for b in BLOCKS:
+		if "a" not in b["plat"]:
+			w("\t\t{%s, %s, %s}," % (jstr(b["id"]), jstr(plain(b["ru"])), jstr(plain(b["en"]))))
 	w("\t};")
 	w("")
 	w("\tprivate DarGramBlocks() {")
@@ -364,7 +480,26 @@ def cpp():
 			if i[1] == "m":
 				opts = ", { " + ", ".join("{ %s, %s, %s }" % (cstr(k[0]), cstr(k[1]), cstr(k[2])) for k in i[3]) + " }"
 			ins.append("{ %s, '%s', %s%s }" % (cstr(i[0]), i[1], cstr(i[2]), opts))
-		w("\t\t{ %s, %d, Shape::%s, %s, %s, %s, %s, { %s } }," % (cstr(b["id"]), ci, b["shape"].capitalize(), cstr(b["ru"]), cstr(b["en"]), cstr(b["ru2"]), cstr(b["en2"]), ", ".join(ins)))
+		facts = ", ".join("{ %d, %s, %s, %s }" % (fact_index(p[0]), cstr(p[1]), cstr(p[2]), cstr(p[3])) for p in perms(b))
+		w("\t\t{ %s, %d, Shape::%s, %s, %s, %s, %s, { %s }, { %s } }," % (cstr(b["id"]), ci, b["shape"].capitalize(), cstr(b["ru"]), cstr(b["en"]), cstr(b["ru2"]), cstr(b["en2"]), ", ".join(ins), facts))
+	w("\t};")
+	w("\treturn result;")
+	w("}")
+	w("")
+	w("const std::vector<Fact> &Facts() {")
+	w("\tstatic const auto result = std::vector<Fact>{")
+	for f in FACTS:
+		w("\t\t{ %s, %d, %s, %s, %s }," % (cstr(f[0]), f[1], cstr(f[2]), cstr(f[3]), cstr(f[4])))
+	w("\t};")
+	w("\treturn result;")
+	w("}")
+	w("")
+	w("// Blocks that work only in DarGram for Android.")
+	w("const std::vector<Option> &OtherBlocks() {")
+	w("\tstatic const auto result = std::vector<Option>{")
+	for b in BLOCKS:
+		if "d" not in b["plat"]:
+			w("\t\t{ %s, %s, %s }," % (cstr(b["id"]), cstr(plain(b["ru"])), cstr(plain(b["en"]))))
 	w("\t};")
 	w("\treturn result;")
 	w("}")

@@ -42,13 +42,30 @@ exists() {
 upstream() {
 	sed -n "s/^  UPSTREAM_VERSION: '\(.*\)'.*/\1/p" "$workflows/$1.yml" | tr -d '\r'
 }
+notes() {
+	local file="DarGram-$DARGRAM_VERSION"
+	cat <<-END
+		DarGram $DARGRAM_VERSION для Android (на основе Telegram $(upstream android)), Linux, Windows и macOS (на основе Telegram Desktop $(upstream desktop)).
+
+		Какой файл скачать:
+
+		- **Android, телефон или планшет:** \`$file-Android.apk\`
+		- **Windows:** \`$file-Windows-x64.zip\`, для 32-битной системы \`x86\`, для процессора ARM \`arm64\`
+		- **macOS, Intel и Apple Silicon:** \`$file-macOS.zip\`
+		- **Linux:** \`$file-Linux-x64.tar.xz\`
+
+		Остальные файлы Android обычно не нужны: \`GooglePlay\` это сборка для Google Play (\`.aab\` на телефон не ставится), \`Huawei\` для Huawei AppGallery, \`Beta\` ставится отдельным приложением «DarGram Beta».
+
+		Файлы появляются здесь по мере сборки. Коммит $GITHUB_SHA.
+	END
+}
 if ! exists; then
 	# Created without files: with files gh makes a draft first, and two jobs could make two drafts.
-	gh release create "$tag" \
+	notes | gh release create "$tag" \
 		--repo "$GITHUB_REPOSITORY" \
 		--target "$target" \
 		--title "DarGram $DARGRAM_VERSION" \
-		--notes "DarGram $DARGRAM_VERSION for Android (based on Telegram $(upstream android)), Linux, Windows and macOS (based on Telegram Desktop $(upstream desktop)). Files appear here as their builds finish. Commit $GITHUB_SHA." ||
+		--notes-file - ||
 		{ sleep 5; exists; }
 fi
 

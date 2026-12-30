@@ -8,6 +8,7 @@ on:
       - 'patches/android.patch'
       - 'patches/version-android.patch'
       - '.github/workflows/android.yml'
+      - '.github/scripts/app-hash.sh'
       - '.github/scripts/dargram-version.sh'
       - '.github/scripts/publish-release.sh'
   workflow_dispatch:
@@ -55,13 +56,18 @@ jobs:
         include:
           # One release variant per module: each variant of TMessagesProj builds
           # the native code for all four ABIs again, so `assemble` would not fit in time.
+          # `file` is what people see in the release: DarGram-<version>-<file>.apk
           - module: TMessagesProj_App
+            file: Android-GooglePlay
             tasks: ':TMessagesProj_App:assembleAfatRelease :TMessagesProj_App:bundleBundleAfatRelease'
           - module: TMessagesProj_AppStandalone
+            file: Android
             tasks: ':TMessagesProj_AppStandalone:assembleAfatStandalone'
           - module: TMessagesProj_AppHuawei
+            file: Android-Huawei
             tasks: ':TMessagesProj_AppHuawei:assembleAfatRelease'
           - module: TMessagesProj_AppHockeyApp
+            file: Android-Beta
             tasks: ':TMessagesProj_AppHockeyApp:assembleAfatHA_public'
 
     steps:
@@ -203,9 +209,16 @@ jobs:
             echo "No ANDROID_KEYSTORE_BASE64 secret, signing with the upstream public key."
           fi
 
+      - name: Check the shared api_hash.
+        env:
+          APP_HASH: ${{ secrets.APP_HASH }}
+        run: bash dargram/.github/scripts/app-hash.sh
+
       - name: Build.
         working-directory: telegram
         env:
+          # Only this step gets it. BuildConfig keeps it, the caches of the native code do not.
+          DARGRAM_APP_HASH: ${{ secrets.APP_HASH }}
           # Read by CMake 3.17+ when it configures, for every native module.
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
@@ -283,13 +296,24 @@ jobs:
           done
           echo "This run's native cache is not there, nothing deleted."
 
+      - name: Name the files.
+        run: |
+          mkdir out
+          find telegram/${{ matrix.module }}/build/outputs -name '*.apk' -o -name '*.aab' |
+            while read -r file; do
+              target="out/DarGram-$DARGRAM_VERSION-${{ matrix.file }}.${file##*.}"
+              if [ -e "$target" ]; then
+                echo "::error::$file would replace another file as $target."
+                exit 1
+              fi
+              mv -v "$file" "$target"
+            done
+
       - name: Upload artifact.
         uses: actions/upload-artifact@v4
         with:
-          name: DarGram-${{ env.DARGRAM_VERSION }}-${{ matrix.module }}
-          path: |
-            telegram/${{ matrix.module }}/build/outputs/apk/**/*.apk
-            telegram/${{ matrix.module }}/build/outputs/bundle/**/*.aab
+          name: DarGram-${{ env.DARGRAM_VERSION }}-${{ matrix.file }}
+          path: out/*
           if-no-files-found: error
 
   release:
@@ -317,26 +341,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: DarGram-${{ env.DARGRAM_VERSION }}-*
-          path: artifacts
-
-      - name: Collect APK and AAB files.
-        run: |
-          mkdir -p release
-          if [ -d artifacts ]; then
-            for dir in artifacts/DarGram-"$DARGRAM_VERSION"-*; do
-              module="${dir#artifacts/DarGram-"$DARGRAM_VERSION"-}"
-              find "$dir" -type f \( -name '*.apk' -o -name '*.aab' \) -print0 |
-                while IFS= read -r -d '' file; do
-                  cp "$file" "release/DarGram-$DARGRAM_VERSION-$module-$(basename "$file")"
-                done
-            done
-          fi
-          ls -la release
+          path: release
+          merge-multiple: true
 
       - name: Publish the release.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           bash dargram/.github/scripts/publish-release.sh dargram \
-            '^(VERSION|patches/(version-)?android\.patch|\.github/workflows/android\.yml|\.github/scripts/(dargram-version|publish-release)\.sh)$' \
+            '^(VERSION|patches/(version-)?android\.patch|\.github/workflows/android\.yml|\.github/scripts/(app-hash|dargram-version|publish-release)\.sh)$' \
             release/*

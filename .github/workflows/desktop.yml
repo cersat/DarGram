@@ -66,6 +66,8 @@ jobs:
         run: bash dargram/.github/scripts/dargram-version.sh dargram
 
       - name: Clone Telegram Desktop and apply the patch.
+        env:
+          APP_HASH: ${{ secrets.APP_HASH }}
         run: |
           git init tdesktop
           cd tdesktop
@@ -75,6 +77,7 @@ jobs:
           git submodule update --init --recursive --jobs 8
           git apply --whitespace=nowarn ../dargram/patches/desktop.patch
           bash ../dargram/.github/scripts/apply-version-desktop.sh ../dargram .
+          bash ../dargram/.github/scripts/app-hash.sh .
 
       - name: Generate Dockerfile.
         run: |
@@ -298,6 +301,8 @@ jobs:
 
       - name: Clone Telegram Desktop and apply the patch.
         shell: bash
+        env:
+          APP_HASH: ${{ secrets.APP_HASH }}
         run: |
           cd "$(cygpath -u "$TBUILD")"
           git init tdesktop
@@ -308,6 +313,7 @@ jobs:
           git submodule update --init --recursive --jobs 8
           git apply --whitespace=nowarn "$GITHUB_WORKSPACE/dargram/patches/desktop.patch"
           bash "$GITHUB_WORKSPACE/dargram/.github/scripts/apply-version-desktop.sh" "$(cygpath -u "$GITHUB_WORKSPACE")/dargram" .
+          bash "$GITHUB_WORKSPACE/dargram/.github/scripts/app-hash.sh" .
 
       - name: First set up.
         shell: bash
@@ -543,9 +549,13 @@ jobs:
 
       - name: DarGram version.
         shell: bash
-        run: bash dargram/.github/scripts/dargram-version.sh dargram
+        run: |
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          bash dargram/.github/scripts/dargram-version.sh dargram
 
       - name: Clone Telegram Desktop and apply the patch.
+        env:
+          APP_HASH: ${{ secrets.APP_HASH }}
         run: |
           git init tdesktop
           cd tdesktop
@@ -555,6 +565,13 @@ jobs:
           git submodule update --init --recursive --jobs 8
           git apply --whitespace=nowarn ../dargram/patches/desktop.patch
           bash ../dargram/.github/scripts/apply-version-desktop.sh ../dargram .
+          bash ../dargram/.github/scripts/app-hash.sh .
+
+          # libjxl is built for x86_64 and arm64 at once. On an Intel Mac it adds -march=x86-64 to two
+          # files, and that breaks their arm64 half. Without AVX it does the same as on Apple Silicon.
+          prepare=Telegram/build/prepare/prepare.py
+          sed -i '' 's/-DJPEGXL_WARNINGS_AS_ERRORS=OFF/& -DCXX_MAVX2_SUPPORTED=OFF -DCXX_MAVX512F_SUPPORTED=OFF/' $prepare
+          grep -q 'CXX_MAVX2_SUPPORTED=OFF' $prepare
 
       - name: First set up.
         run: |
@@ -572,6 +589,10 @@ jobs:
           meson --version
           ninja --version
           pkg-config --version
+
+          # Homebrew's own libraries (zstd, libpng and others) are x86_64 only. Qt and the rest search
+          # /usr/local for them and could not link their arm64 half, so hide them. The tools stay.
+          sudo rm -rf /usr/local/include /usr/local/lib/cmake /usr/local/lib/pkgconfig
 
           # Disable spotlight.
           sudo mdutil -a -i off
@@ -609,7 +630,7 @@ jobs:
           path: |
             Libraries
             ThirdParty
-          key: ${{ steps.libs.outputs.cache-primary-key }}${{ steps.build-libs.outcome != 'success' && format('-partial-{0}', github.run_id) || '' }}
+          key: ${{ steps.libs.outputs.cache-primary-key }}${{ steps.build-libs.outcome != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
 
       - name: Install ccache.
         # After the libraries, so that none of their builds picks it up.
@@ -653,12 +674,14 @@ jobs:
           )
           echo "prefix=ccache-desktop-macos-$compiler-" >> "$GITHUB_OUTPUT"
           echo "sources=$sources" >> "$GITHUB_OUTPUT"
+          # What is left of the job's 360 minutes, without 15 to save the cache and publish.
+          echo "BUILD_MINUTES=$(( 345 - ($(date +%s) - JOB_START) / 60 ))" >> "$GITHUB_ENV"
 
       - name: Restore the compiler cache.
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-
             ${{ steps.ccache-key.outputs.prefix }}
@@ -666,7 +689,7 @@ jobs:
       - name: Build.
         id: build
         # Also stops before the job does, so that what is compiled is saved.
-        timeout-minutes: 320
+        timeout-minutes: ${{ fromJSON(env.BUILD_MINUTES) }}
         run: |
           ccache --zero-stats
 
@@ -699,14 +722,14 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Delete older compiler caches.
         if: ${{ !cancelled() && steps.ccache.outputs.misses != '' && steps.ccache.outputs.misses != '0' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          KEEP: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}
+          KEEP: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.sources }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: bash dargram/.github/scripts/ccache-delete-older.sh ccache-desktop-macos-
 
       - name: Pack.

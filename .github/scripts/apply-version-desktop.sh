@@ -11,9 +11,10 @@ cd "$2"
 export DARGRAM_VERSION
 export DARGRAM_VERSION_RC="${DARGRAM_VERSION//./,},0"
 
-# About box, Settings and main menu: "DarGram version (Telegram x.y.z)".
+# About box, Settings and main menu: "DarGram version (Telegram x.y.z)". The update check compares it too.
 git apply --whitespace=nowarn "$dargram/patches/version-desktop.patch"
-perl -pi -e 's/\@DARGRAM_VERSION\@/$ENV{DARGRAM_VERSION}/g' Telegram/SourceFiles/boxes/about_box.cpp
+version_file=Telegram/SourceFiles/dargram/dargram_update.cpp
+perl -pi -e 's/\@DARGRAM_VERSION\@/$ENV{DARGRAM_VERSION}/g' "$version_file"
 
 # Windows file properties.
 rc=Telegram/Resources/winrc/Telegram.rc
@@ -34,8 +35,9 @@ check() {
 	fi
 }
 v=$(printf '%s' "$DARGRAM_VERSION" | sed 's/\./\\./g')
-check Telegram/SourceFiles/boxes/about_box.cpp '@DARGRAM_VERSION@' 0
-check Telegram/SourceFiles/boxes/about_box.cpp "u\"$v\"_q" 1
+check "$version_file" '@DARGRAM_VERSION@' 0
+check "$version_file" "u\"$v\"_q" 1
+check Telegram/SourceFiles/boxes/about_box.cpp 'DarGram::Version\(\)' 1
 check "$rc" "^[[:space:]]*(FILEVERSION|PRODUCTVERSION) ${DARGRAM_VERSION_RC}[[:space:]]*\$" 2
 check "$rc" "\"(FileVersion|ProductVersion)\", \"$v\\.0\"" 2
 check "$plist" "<string>$v</string>" 1
