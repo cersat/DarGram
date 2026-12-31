@@ -50806,7 +50806,7 @@ index 03d0ba33..2eae3e45 100644
      <string name="English">Inglês</string>
      <string name="LanguageNameInEnglish">Portuguese (Brazil)</string>
 diff --git a/TMessagesProj/src/main/res/values-ru/strings.xml b/TMessagesProj/src/main/res/values-ru/strings.xml
-index 24c56292..ec81695c 100644
+index 24c56292..e925c35a 100644
 --- a/TMessagesProj/src/main/res/values-ru/strings.xml
 +++ b/TMessagesProj/src/main/res/values-ru/strings.xml
 @@ -1,7 +1,7 @@
@@ -50819,7 +50819,7 @@ index 24c56292..ec81695c 100644
      <string name="LanguageName">Русский</string>
      <string name="English">Английский</string>
      <string name="LanguageNameInEnglish">Russian</string>
-@@ -263,4 +263,139 @@
+@@ -263,4 +263,161 @@
      <string name="RemindTodayAt">\'Отправить сегодня в\' HH:mm</string>
      <string name="RemindDayAt">\'Отправить\' d MMM \'в\' HH:mm</string>
      <string name="RemindDayYearAt">\'Напомнить\' d MMM yyyy \'в\' HH:mm</string>
@@ -50958,16 +50958,6 @@ index 24c56292..ec81695c 100644
 +    <string name="DarGramExportProtected">Защищено от сохранения</string>
 +    <string name="DarGramExportSelfDestructing">Самоуничтожающееся сообщение, не сохранено</string>
 +    <string name="DarGramExportProtectedChat">Сохранение из этого чата запрещено.</string>
- </resources>
-\ No newline at end of file
-diff --git a/TMessagesProj/src/main/res/values-ru/strings_dargram_privacy.xml b/TMessagesProj/src/main/res/values-ru/strings_dargram_privacy.xml
-new file mode 100644
-index 00000000..06ff21c1
---- /dev/null
-+++ b/TMessagesProj/src/main/res/values-ru/strings_dargram_privacy.xml
-@@ -0,0 +1,25 @@
-+<?xml version="1.0" encoding="utf-8"?>
-+<resources>
 +    <string name="DarGramPrivacy">Приватность</string>
 +    <string name="DarGramTwins">Защита от двойников</string>
 +    <string name="DarGramTwinsInfo">Предупреждает в личном чате, если человек не из контактов назвался как один из них, в том числе похожими буквами («a» вместо «а»). Имена сравниваются только на этом устройстве.</string>
@@ -50990,7 +50980,8 @@ index 00000000..06ff21c1
 +    <string name="DarGramSecondChatsInfo">После второго кода видны только эти чаты. Добавь несколько обычных: пустое приложение выглядит подозрительно. У каждого аккаунта набор свой.</string>
 +    <string name="DarGramSecondOff">Выключить двойное дно</string>
 +    <string name="DarGramSecondSame">Этот код уже открывает другой набор чатов. Выбери другой.</string>
-+</resources>
+ </resources>
+\ No newline at end of file
 diff --git a/TMessagesProj/src/main/res/values-uk/strings.xml b/TMessagesProj/src/main/res/values-uk/strings.xml
 index d4683443..bb5a1a9e 100644
 --- a/TMessagesProj/src/main/res/values-uk/strings.xml
@@ -51006,7 +50997,7 @@ index d4683443..bb5a1a9e 100644
      <string name="English">Англійська</string>
      <string name="LanguageNameInEnglish">Ukrainian</string>
 diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
-index da8c1b75..0e39f755 100644
+index da8c1b75..44870ae8 100644
 --- a/TMessagesProj/src/main/res/values/strings.xml
 +++ b/TMessagesProj/src/main/res/values/strings.xml
 @@ -1,7 +1,7 @@
@@ -51019,7 +51010,7 @@ index da8c1b75..0e39f755 100644
      <string name="LanguageName">English</string>
      <string name="English">English</string>
      <string name="LanguageNameInEnglish">English</string>
-@@ -12175,4 +12175,139 @@
+@@ -12175,4 +12175,161 @@
      <string name="AdsInfoCompactLaunchTitle">Easy to Launch</string>
      <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
      <string name="AdsInfoCompactButton">Launch your Ad</string>
@@ -51158,15 +51149,6 @@ index da8c1b75..0e39f755 100644
 +    <string name="DarGramExportProtected">Protected from saving</string>
 +    <string name="DarGramExportSelfDestructing">Self-destructing message, not saved</string>
 +    <string name="DarGramExportProtectedChat">Saving is not allowed in this chat.</string>
- </resources>
-diff --git a/TMessagesProj/src/main/res/values/strings_dargram_privacy.xml b/TMessagesProj/src/main/res/values/strings_dargram_privacy.xml
-new file mode 100644
-index 00000000..0159d9b3
---- /dev/null
-+++ b/TMessagesProj/src/main/res/values/strings_dargram_privacy.xml
-@@ -0,0 +1,25 @@
-+<?xml version="1.0" encoding="utf-8"?>
-+<resources>
 +    <string name="DarGramPrivacy">Privacy</string>
 +    <string name="DarGramTwins">Lookalike warning</string>
 +    <string name="DarGramTwinsInfo">Warns you in a private chat when a person who is not in your contacts has the name of one of them, similar letters like “a” and “а” included. Names are compared only on this device.</string>
@@ -51189,7 +51171,7 @@ index 00000000..0159d9b3
 +    <string name="DarGramSecondChatsInfo">Only these chats are visible after the second passcode. Add a few ordinary ones: an empty app looks suspicious. Every account has its own set.</string>
 +    <string name="DarGramSecondOff">Turn off double bottom</string>
 +    <string name="DarGramSecondSame">This passcode already opens the other set of chats. Choose a different one.</string>
-+</resources>
+ </resources>
 diff --git a/TMessagesProj_AppStandalone/src/main/res/mipmap-anydpi-v26/ic_launcher_sa.xml b/TMessagesProj_AppStandalone/src/main/res/mipmap-anydpi-v26/ic_launcher_sa.xml
 index d3526773..541f0a18 100644
 --- a/TMessagesProj_AppStandalone/src/main/res/mipmap-anydpi-v26/ic_launcher_sa.xml
